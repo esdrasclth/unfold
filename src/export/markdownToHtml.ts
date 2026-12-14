@@ -169,10 +169,10 @@ function prepareMarkdown(source: string): { markdown: string; footnotes: string[
   // a enlaces explícitos conserva su texto y evita párrafos vacíos.
   markdown = markdown.replace(/(^|\s)(https?:\/\/[^\s<]+)/g, (_all, prefix: string, url: string) => `${prefix}[${url}](${url})`);
   markdown = markdown.replace(/\[\^([^\]]+)\]/g, (_all, id: string) => {
-    const number = footnotes.length + 1;
-    if (!footnotes.some((entry) => entry.startsWith(`${id}::`))) {
-      footnotes.push(`${id}::${definitions.get(id) ?? ""}`);
-    }
+    // La misma id conserva su número: el de su primera aparición.
+    let index = footnotes.findIndex((entry) => entry.startsWith(`${id}::`));
+    if (index < 0) index = footnotes.push(`${id}::${definitions.get(id) ?? ""}`) - 1;
+    const number = index + 1;
     return `<sup class="footnote-ref"><a href="#fn-${escapeAttribute(id)}">${number}</a></sup>`;
   });
   return { markdown, footnotes };
