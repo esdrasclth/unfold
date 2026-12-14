@@ -1,5 +1,11 @@
 import { EditorView, WidgetType } from "@codemirror/view";
-import { parseTableSource } from "./tables.ts";
+import {
+  cellDisplayText,
+  parseTableLines,
+  type TableContext,
+  type TableLine,
+  type TableMarker,
+} from "./tables.ts";
 
 /** Viñeta redonda que sustituye al `-`, `*` o `+` de una lista. */
 export class BulletWidget extends WidgetType {
@@ -115,31 +121,67 @@ type Align = "left" | "center" | "right";
  * Markdown y la tabla vuelve a mostrarse como texto para editarla.
  */
 export class TableWidget extends WidgetType {
-  private readonly source: string;
-  private readonly from: number;
+  /** Líneas ya sin el prefijo de cita o lista, con su posición en el documento. */
+  readonly lines: readonly TableLine[];
+  readonly context: TableContext;
+  /** Número o viñeta del ítem cuando la tabla empieza en su línea. */
+  readonly marker: TableMarker | null;
 
-  constructor(source: string, from: number) {
+  constructor(
+    lines: readonly TableLine[],
+    context: TableContext = { quoted: false, lists: 0 },
+    marker: TableMarker | null = null,
+  ) {
     super();
-    this.source = source;
-    this.from = from;
+    this.lines = lines;
+    this.context = context;
+    this.marker = marker;
+  }
+
+  /** El texto que se dibuja: lo que queda de la tabla al quitar los prefijos. */
+  get source(): string {
+    return this.lines.map((line) => line.text).join("\n");
+  }
+
+  get from(): number {
+    return this.lines[0]?.from ?? 0;
   }
 
   eq(other: TableWidget): boolean {
-    return other.source === this.source && other.from === this.from;
+    return (
+      other.lines.length === this.lines.length &&
+      other.lines.every((line, i) => line.from === this.lines[i].from && line.text === this.lines[i].text) &&
+      other.context.quoted === this.context.quoted &&
+      other.context.lists === this.context.lists &&
+      other.marker?.text === this.marker?.text
+    );
   }
 
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement("div");
     wrap.className = "cm-md-table";
+    // Dentro de una cita o una lista la tabla conserva su barra y su sangría:
+    // si no, parecería salir del contenedor en cuanto el cursor se va.
+    if (this.context.quoted) wrap.classList.add("is-quoted");
+    if (this.context.lists > 0) {
+      wrap.classList.add("is-listed");
+      wrap.style.setProperty("--md-table-lists", String(this.context.lists));
+    }
 
     // El mismo modelo que usa la navegación con tabulador, así el clic y el
     // teclado no pueden discrepar sobre dónde empieza cada celda.
-    const model = parseTableSource(this.source, this.from);
+    const model = parseTableLines(this.lines);
     const body = model.rows.filter((row) => !row.delimiter);
     if (body.length === 0) return wrap;
 
-    const text = (cell: { from: number; to: number }): string =>
-      this.source.slice(cell.from - this.from, cell.to - this.from);
+    // Las celdas vienen en coordenadas del documento; su texto se busca en la
+    // línea que las contiene, porque entre líneas hay prefijos que no cuentan.
+    const text = (cell: { from: number; to: number }): string => {
+      const line = this.lines.find(
+        (candidate) => cell.from >= candidate.from && cell.to <= candidate.from + candidate.text.length,
+      );
+      return line ? line.text.slice(cell.from - line.from, cell.to - line.from) : "";
+    };
 
     const delimiter = model.rows.find((row) => row.delimiter);
     const aligns: Align[] = (delimiter?.cells ?? []).map((cell) => {
@@ -158,7 +200,7 @@ export class TableWidget extends WidgetType {
       const tr = document.createElement("tr");
       for (const [index, cell] of row.cells.entries()) {
         const el = document.createElement(tag);
-        renderInline(text(cell).trim(), el);
+        renderInline(cellDisplayText(text(cell).trim()), el);
         el.style.textAlign = aligns[index] ?? "left";
         // Guardamos dónde empieza la celda en el documento real.
         el.dataset.from = String(cell.from);
@@ -176,7 +218,29 @@ export class TableWidget extends WidgetType {
     const tbody = document.createElement("tbody");
     for (const row of body.slice(1)) tbody.appendChild(build(row, "td"));
     table.appendChild(tbody);
-    wrap.appendChild(table);
+
+    // La tabla que empieza en la línea de un ítem se come su marcador al
+    // cubrir la línea: se dibuja aquí, a la izquierda de la primera fila, en
+    // la sangría del ítem, como en cualquier otra línea de la lista. La tabla
+    // va entonces en su propio contenedor con desplazamiento, porque el de
+    // fuera recortaría el marcador que asoma por la izquierda.
+    if (this.marker) {
+      wrap.classList.add("has-marker");
+      const mark = document.createElement("span");
+      mark.className = "cm-md-table-marker";
+      mark.setAttribute("aria-hidden", "true");
+      if (this.marker.ordered) {
+        mark.textContent = this.marker.text;
+      } else {
+        mark.appendChild(new BulletWidget().toDOM());
+      }
+      const scroll = document.createElement("div");
+      scroll.className = "cm-md-table-scroll";
+      scroll.appendChild(table);
+      wrap.append(mark, scroll);
+    } else {
+      wrap.appendChild(table);
+    }
 
     wrap.addEventListener("mousedown", (event) => {
       event.preventDefault();

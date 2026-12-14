@@ -14,10 +14,13 @@ import {
   ViewPlugin,
   type ViewUpdate,
 } from "@codemirror/view";
+import { footnotes } from "./footnotes.ts";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import { frontmatterRange } from "./frontmatter.ts";
 import { inlineMath } from "./inlineMath.ts";
 import { MathWidget, mathBlocks } from "./math.ts";
 import { MermaidWidget } from "./mermaid.ts";
+import { readTable, tableSource, type TableContext, type TableSource } from "./tables.ts";
 import { BulletWidget, ImageWidget, RuleWidget, TableWidget, TaskWidget } from "./widgets.ts";
 
 /**
@@ -309,6 +312,13 @@ export function buildDecorations(
         if (name === "LinkMark" || name === "URL" || name === "LinkTitle") {
           const parent = node.node.parent;
           if (parent?.name === "Image") return; // ya sustituido por el widget
+          // Un URL que no cuelga de `[texto](…)` es la dirección misma, no
+          // sintaxis: URL suelta de GFM (`https://…`, `www.…`, correo) o la de
+          // `<…>`. Ocultarla borraría el texto del documento; se pinta como enlace.
+          if (name === "URL" && parent?.name !== "Link") {
+            decorations.push(inlineMark.link.range(node.from, node.to));
+            return;
+          }
           if (parent && !touches(parent.from, parent.to)) {
             conceal(node.from, node.to);
           } else if (name === "URL") {
@@ -334,37 +344,140 @@ export function buildDecorations(
  * `StateField`, nunca desde un `ViewPlugin`, porque necesita conocerlas antes
  * de calcular la disposición vertical.
  *
- * Para que siga siendo barato recorremos únicamente los bloques de primer
- * nivel del árbol en vez de todo el documento.
+ * Para que siga siendo barato no recorremos todo el documento: sólo los
+ * bloques de primer nivel y, dentro de ellos, los contenedores donde una tabla
+ * puede vivir (citas y listas). Párrafos, código y demás no se abren. Se
+ * recorre con un `TreeCursor`, que no reserva un objeto por nodo.
  */
-function buildTables(state: EditorState): DecorationSet {
+interface TableScan {
+  decorations: DecorationSet;
+  /**
+   * Cada tabla en orden, de tres en tres: principio de su primera línea, final
+   * de la última y principio del nodo `Table` (para volver a encontrarlo).
+   */
+  spans: number[];
+  /** Índices de las tablas que toca la selección, en orden. */
+  touched: number[];
+  /** El árbol con el que se calculó: si cambia, las tablas pueden ser otras. */
+  tree: Tree;
+}
+
+const TOP_LEVEL: TableContext = { quoted: false, lists: 0 };
+
+/** Si la selección toca el rango, la tabla se edita en crudo. */
+function selectionTouches(state: EditorState, from: number, to: number): boolean {
+  for (const range of state.selection.ranges) {
+    if (range.from <= to && range.to >= from) return true;
+  }
+  return false;
+}
+
+/**
+ * El reemplazo cubre las líneas enteras: así el prefijo (y las decoraciones de
+ * cita o lista de esas líneas) desaparece con ellas, y el widget dibuja el
+ * contexto por su cuenta.
+ */
+function tableDecoration(source: TableSource): Range<Decoration> {
+  return Decoration.replace({
+    widget: new TableWidget(source.lines, source.context, source.marker),
+    block: true,
+  }).range(source.from, source.to);
+}
+
+function scanTables(state: EditorState): TableScan {
   const decorations: Range<Decoration>[] = [];
+  const spans: number[] = [];
+  const touched: number[] = [];
+  const doc = state.doc;
   const tree = syntaxTree(state);
+  const cursor = tree.cursor();
 
-  for (let node = tree.topNode.firstChild; node; node = node.nextSibling) {
-    if (node.name !== "Table") continue;
-
-    // Con el cursor dentro mostramos los pipes tal cual, para poder editarlos.
-    let editing = false;
-    for (const range of state.selection.ranges) {
-      if (range.from <= node.to && range.to >= node.from) {
-        editing = true;
-        break;
+  const visit = (context: TableContext): void => {
+    if (!cursor.firstChild()) return;
+    do {
+      const name = cursor.name;
+      if (name === "Blockquote") {
+        visit(context.quoted ? context : { quoted: true, lists: context.lists });
+      } else if (name === "BulletList" || name === "OrderedList") {
+        visit({ quoted: context.quoted, lists: context.lists + 1 });
+      } else if (name === "ListItem") {
+        visit(context);
+      } else if (name === "Table") {
+        // Se mira toda la extensión de las líneas, prefijo incluido: el `> ` o
+        // el marcador de lista también quedan bajo el widget.
+        const from = doc.lineAt(cursor.from).from;
+        const to = doc.lineAt(cursor.to).to;
+        const index = spans.length / 3;
+        spans.push(from, to, cursor.from);
+        // Con el cursor dentro mostramos los pipes tal cual, para poder editarlos.
+        if (selectionTouches(state, from, to)) {
+          touched.push(index);
+          continue;
+        }
+        decorations.push(tableDecoration(readTable(state, cursor, context)));
       }
-    }
-    if (editing) continue;
+    } while (cursor.nextSibling());
+    cursor.parent();
+  };
+  visit(TOP_LEVEL);
 
-    const first = state.doc.lineAt(node.from);
-    const last = state.doc.lineAt(node.to);
-    decorations.push(
-      Decoration.replace({
-        widget: new TableWidget(state.doc.sliceString(first.from, last.to), first.from),
-        block: true,
-      }).range(first.from, last.to),
-    );
+  return { decorations: Decoration.set(decorations, true), spans, touched, tree };
+}
+
+/**
+ * Las tablas que toca la selección, en el formato de `scan.touched`. Búsqueda
+ * binaria: las tablas no se solapan, así que sus finales también van en orden.
+ */
+function touchedTables(spans: readonly number[], state: EditorState): number[] {
+  const found = new Set<number>();
+  const count = spans.length / 3;
+  for (const range of state.selection.ranges) {
+    let low = 0;
+    let high = count;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (spans[mid * 3 + 1] < range.from) low = mid + 1;
+      else high = mid;
+    }
+    for (let i = low; i < count && spans[i * 3] <= range.to; i++) found.add(i);
+  }
+  return [...found].sort((a, b) => a - b);
+}
+
+const sameList = (a: readonly number[], b: readonly number[]): boolean =>
+  a.length === b.length && a.every((value, i) => value === b[i]);
+
+/**
+ * Sólo cambió la selección y el árbol es el mismo: en vez de rehacer todas
+ * las tablas, se quita el widget de las que la selección acaba de tocar y se
+ * crea el de las que acaba de soltar. Con miles de tablas, entrar en una con
+ * el cursor ya no cuesta lo que recorrer el documento.
+ */
+function patchTables(scan: TableScan, state: EditorState, touched: number[]): TableScan | null {
+  const before = new Set(scan.touched);
+  const after = new Set(touched);
+  const remove = new Set<number>();
+  for (const index of after) if (!before.has(index)) remove.add(scan.spans[index * 3]);
+
+  const add: Range<Decoration>[] = [];
+  for (const index of before) {
+    if (after.has(index)) continue;
+    let node: SyntaxNode | null = scan.tree.resolveInner(scan.spans[index * 3 + 2], 1);
+    while (node && node.name !== "Table") node = node.parent;
+    if (!node) return null;
+    add.push(tableDecoration(tableSource(state, node)));
   }
 
-  return Decoration.set(decorations, true);
+  const decorations = scan.decorations.update({
+    add,
+    sort: true,
+    filter: remove.size > 0 ? (from) => !remove.has(from) : undefined,
+  });
+  return { decorations, spans: scan.spans, touched, tree: scan.tree };
+}
+
+export function buildTables(state: EditorState): DecorationSet {
+  return scanTables(state).decorations;
 }
 
 function buildMermaid(state: EditorState): DecorationSet {
@@ -382,13 +495,21 @@ function buildMermaid(state: EditorState): DecorationSet {
   return Decoration.set(decorations, true);
 }
 
-const tableField = StateField.define<DecorationSet>({
-  create: (state) => buildTables(state),
+const tableField = StateField.define<TableScan>({
+  create: (state) => scanTables(state),
   update(value, transaction) {
     if (!transaction.docChanged && !transaction.selection) return value;
-    return buildTables(transaction.state);
+    // Mover el cursor sin entrar ni salir de ninguna tabla no cambia ningún
+    // widget: con miles de tablas, rehacerlas todas en cada flecha se nota.
+    if (!transaction.docChanged && syntaxTree(transaction.state) === value.tree) {
+      const touched = touchedTables(value.spans, transaction.state);
+      if (sameList(touched, value.touched)) return value;
+      const patched = patchTables(value, transaction.state, touched);
+      if (patched) return patched;
+    }
+    return scanTables(transaction.state);
   },
-  provide: (field) => EditorView.decorations.from(field),
+  provide: (field) => EditorView.decorations.from(field, (scan) => scan.decorations),
 });
 
 const mermaidField = StateField.define<DecorationSet>({
@@ -429,5 +550,5 @@ const livePreviewPlugin = ViewPlugin.fromClass(
 );
 
 export function livePreview(): Extension {
-  return [tableField, mermaidField, mathBlocks(), livePreviewPlugin];
+  return [tableField, mermaidField, mathBlocks(), livePreviewPlugin, footnotes()];
 }

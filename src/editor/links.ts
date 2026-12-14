@@ -1,5 +1,5 @@
 import { syntaxTree } from "@codemirror/language";
-import { EditorSelection, type Extension } from "@codemirror/state";
+import { EditorSelection, type EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { headingsOf } from "./headings.ts";
 import { slugify } from "../export/markdownToHtml.ts";
@@ -12,22 +12,41 @@ export interface LinkHandlers {
   notify: (message: string) => void;
 }
 
-/** Destino de un enlace en la posición dada, si lo hay. */
-function urlAt(view: EditorView, pos: number): string | null {
-  let node = syntaxTree(view.state).resolveInner(pos, -1);
+/**
+ * Destino de un enlace en la posición dada, si lo hay.
+ *
+ * Recibe el estado y no la vista para poder probarse sin DOM. Las direcciones
+ * sueltas de GFM se normalizan para que `follow` las acepte: `www.x` no tiene
+ * esquema y un correo suelto no es una URL hasta que lleva `mailto:`.
+ */
+export function urlAtState(state: EditorState, pos: number): string | null {
+  let node = syntaxTree(state).resolveInner(pos, -1);
   while (node.parent) {
-    if (node.name === "Link" || node.name === "Autolink") break;
+    if (node.name === "Link" || node.name === "Autolink" || node.name === "URL") break;
     node = node.parent;
   }
   if (node.name === "Autolink") {
-    return view.state.doc.sliceString(node.from, node.to).replace(/^<|>$/g, "");
+    return state.doc.sliceString(node.from, node.to).replace(/^<|>$/g, "");
+  }
+  if (node.name === "URL") {
+    // Dentro de `[texto](url)` o `<url>` ya lo resuelve el padre.
+    if (node.parent?.name === "Link") return state.doc.sliceString(node.from, node.to);
+    if (node.parent?.name === "Autolink") return state.doc.sliceString(node.from, node.to);
+    const text = state.doc.sliceString(node.from, node.to);
+    if (/^www\./i.test(text)) return `https://${text}`;
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(text) && text.includes("@")) return `mailto:${text}`;
+    return text;
   }
   if (node.name !== "Link") return null;
 
   for (let child = node.firstChild; child; child = child.nextSibling) {
-    if (child.name === "URL") return view.state.doc.sliceString(child.from, child.to);
+    if (child.name === "URL") return state.doc.sliceString(child.from, child.to);
   }
   return null;
+}
+
+function urlAt(view: EditorView, pos: number): string | null {
+  return urlAtState(view.state, pos);
 }
 
 function directoryOf(path: string): string {

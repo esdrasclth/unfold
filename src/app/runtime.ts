@@ -17,7 +17,7 @@ import {
 } from "../files.ts";
 import { rememberRecent } from "../recent.ts";
 import { clearSession, loadSession, saveSession } from "../session.ts";
-import { Tabs } from "../tabs.ts";
+import { Tabs, titleFromDoc } from "../tabs.ts";
 import { saveSnapshot } from "../saveSnapshot.ts";
 import { confirmDialog } from "../ui/confirmDialog.ts";
 import { dialogSnapshot, subscribeDialogs } from "../ui/dialogs.ts";
@@ -45,7 +45,9 @@ import { openCommandPalette } from "../ui/commandPalette.ts";
 import { paletteCommands, type PaletteActions } from "../ui/paletteCommands.ts";
 import { aplicarTemaGuardado, mountViewModes } from "../ui/viewModes.ts";
 import { openDocumentSearch } from "../ui/searchDocuments.ts";
-import { historyKey, loadHistory, recordVersion } from "../history.ts";
+import { flushHistory, historyKey, loadHistory } from "../history.ts";
+import { HistoryKeys } from "../historyKeys.ts";
+import { VersionScheduler } from "../historyScheduler.ts";
 import { migrarDesdeLocalStorage } from "../store.ts";
 import { openHistoryDialog } from "../ui/historyDialog.ts";
 import type { GithubAuthStatus } from "../github.ts";
@@ -106,6 +108,10 @@ let welcomeTabId: number | null = null;
 /** Contenido externo pendiente de resolver mientras hay conflicto. */
 let conflictContent: string | null = null;
 const tabConflicts = new Map<number, string>();
+/** Una versión del historial por pausa de treinta segundos, no por pulsación. */
+const versiones = new VersionScheduler(grabarVersion);
+/** Qué versiones grabó cada pestaña, para mudar sólo esas al cambiar de clave. */
+const clavesHistorial = new HistoryKeys();
 
 // --- Construcción de la interfaz ---------------------------------------------
 
@@ -150,7 +156,7 @@ const shellActions: AppShellActions = {
   onRepositories: () => toggleRepositories(),
   onRecent: () => recentMenu.toggle(),
   onOpen: () => void load(),
-  onSave: () => void persist(false),
+  onSave: () => void guardarAMano(false),
   onSearch: () => openSearchPanel(view),
   onGithub: () => showGithub(),
   onExport: () => void exportHtml(exportContext()),
@@ -177,21 +183,6 @@ const unsubscribeDialogs = subscribeDialogs((dialogs) => pintarShell({ dialogs }
 // Ya pintado el armazón, sus huecos existen: las referencias las puso Preact al
 // montarlos, así que nadie los busca por identificador.
 const el = hosts as { [K in keyof AppHosts]: HTMLElement };
-
-/**
- * Nombre de una pestaña sin archivo, sacado de su primera línea con contenido.
- * Con varios documentos nuevos abiertos, «Sin título» repetido no distingue
- * ninguno; su propio título sí.
- */
-function titleFromDoc(doc: string): string {
-  const first = doc.split("\n").find((line) => line.trim().length > 0) ?? "";
-  const clean = first
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/^[-*+]\s+/, "")
-    .replace(/[*_`~[\]]/g, "")
-    .trim();
-  return clean ? clean.slice(0, 32) : "Sin título";
-}
 
 /**
  * Estado visible del documento y de la barra de estado.
@@ -268,13 +259,47 @@ function scheduleBackup(): void {
   }, 30_000);
 }
 
+// --- Historial local ----------------------------------------------------------
+
+/**
+ * Graba la versión de esa pestaña, esté o no en pantalla.
+ *
+ * La mudanza de clave (título nuevo, primer guardado) se hace aquí y no en
+ * cada pulsación: mover versiones escribe el historial a disco, y teclear la
+ * primera línea cambia el título a cada letra.
+ */
+function grabarVersion(tabId: number): void {
+  const tab = tabs.list().find((item) => item.id === tabId);
+  if (!tab) return;
+  clavesHistorial.record(tab, (tabs.active() === tab ? view.state : tab.state).doc.toString());
+}
+
+/**
+ * Guardar pedido por el usuario: además de escribir el archivo, cierra una
+ * versión. Después del guardado, para que en el primero ya vaya a la clave
+ * de la ruta. El autoguardado llama a `persist` directamente y no graba.
+ *
+ * Con «Guardar como» de un archivo que ya tenía ruta es al revés: lo pendiente
+ * se escribió sobre el original y se graba antes, bajo su ruta; la nueva
+ * empieza su propio historial.
+ */
+async function guardarAMano(saveAs: boolean): Promise<boolean> {
+  const tab = tabs.active();
+  if (saveAs && tab.path) versiones.flush(tab.id);
+  const guardado = await persist(saveAs);
+  versiones.flush();
+  return guardado;
+}
+
 // --- Vigilancia del archivo ---------------------------------------------------
 
 const watcher = new FileWatcher({
   currentContent: () => view.state.doc.toString(),
   isDirty: () => session.dirty,
   onReload: (content) => {
-    // Sin cambios locales que perder, adoptamos el disco sin preguntar.
+    // Sin cambios locales que perder, adoptamos el disco sin preguntar. Lo que
+    // había queda antes como versión, por si la otra aplicación lo estropeó.
+    versiones.flush(tabs.active().id);
     editorController.replaceDocument(content);
     session.dirty = false;
     renderHeader();
@@ -294,6 +319,9 @@ const watcher = new FileWatcher({
 function resolveConflict(keepMine: boolean): void {
   tabConflicts.delete(tabs.active().id);
   if (!keepMine && conflictContent !== null) {
+    // Lo mío se descarta: como al «Descartar» una pestaña, queda en el
+    // historial antes de reemplazarlo.
+    versiones.flush(tabs.active().id);
     editorController.replaceDocument(conflictContent);
     session.dirty = false;
     renderStats(conflictContent);
@@ -339,6 +367,9 @@ async function persistActive(prompt: boolean): Promise<boolean> {
       () => prompt ? saveFileAs(content) : saveFile(tab.path, content),
       () => (tabs.active() === tab ? view.state : tab.state).doc.toString());
     if (!saved) return false;
+    // El primer guardado de un documento sin título lleva sus versiones a la
+    // ruta; si no, al reabrirlo desde el archivo no aparecería ninguna.
+    clavesHistorial.reconcile(tab);
     tabConflicts.delete(tab.id);
     if (tabs.active() === tab) {
       conflictContent = null;
@@ -379,6 +410,9 @@ function applyFile(file: OpenedFile): void {
 /** Todo lo que hay que refrescar cuando cambia el documento en pantalla. */
 function afterTabChange(): void {
   window.clearTimeout(autosaveTimer);
+  // Dejar un documento es una pausa: se cierra su versión ya. Se lee de su
+  // propio estado, no del que ahora está en pantalla.
+  versiones.flush();
   conflictContent = tabConflicts.get(tabs.active().id) ?? null;
   pintarShell({ conflict: conflictContent !== null });
   const doc = view.state.doc.toString();
@@ -479,6 +513,12 @@ async function closeTab(id: number): Promise<void> {
     if (!(await confirmDiscard("cerrar la pestaña"))) return;
   }
 
+  // Antes de cerrarla, mientras su contenido existe. También si se descartan
+  // sus cambios: el historial es justo la red para arrepentirse de eso.
+  versiones.flush(id);
+  // La última pestaña no se cierra, se vacía y sigue siendo el mismo objeto:
+  // sin olvidar su clave, el próximo documento heredaría la del anterior.
+  clavesHistorial.forget(target);
   tabs.close(view, id);
   tabConflicts.delete(id);
   if (id === welcomeTabId) welcomeTabId = null;
@@ -706,7 +746,7 @@ const editorOptions: EditorControllerOptions = {
     scheduleAutosave();
     if (outlineOn) outline.refresh();
     scheduleSessionSave();
-    recordVersion(historyKey(session.path, session.name), doc);
+    versiones.changed(tabs.active().id);
   },
   links: {
     notify,
@@ -784,6 +824,8 @@ repositoryPanel = new RepositoryPanel(el.repositories, {
   onAddFolder: () => void addFolder(),
 });
 window.addEventListener("beforeunload", () => {
+  // En el navegador no hay cierre que esperar: al menos queda encolada.
+  versiones.flush();
   unsubscribeDialogs();
   repositoryPanel.dispose();
 });
@@ -876,7 +918,7 @@ async function recuperarCopia(): Promise<void> {
 const accionesPaleta: PaletteActions = {
   nuevo: newDocument,
   abrir: () => void load(),
-  guardar: () => void persist(false),
+  guardar: () => void guardarAMano(false),
   exportar: () => void exportHtml(exportContext()),
   imprimir: () => void printDocument(exportContext()),
   alternarCodigoFuente: modos.alternarCodigoFuente,
@@ -891,10 +933,14 @@ const accionesPaleta: PaletteActions = {
   buscarEnDocumentos,
   publicar: publishCurrent,
   abrirGithub: showGithub,
-  verHistorial: () =>
-    openHistoryDialog(historyKey(session.path, session.name), view.state.doc.toString(), (content) =>
+  verHistorial: () => {
+    // Lo último escrito tiene que estar en la lista aunque no haya pasado la
+    // pausa: es lo primero que se busca al abrirla.
+    versiones.flush();
+    openHistoryDialog(clavesHistorial.reconcile(tabs.active()), view.state.doc.toString(), (content) =>
       editorController.replaceDocument(content),
-    ),
+    );
+  },
   configurarCarpetaCopias: () => void configurarCarpetaCopias(),
   recuperarCopia: () => void recuperarCopia(),
   enCodigoFuente: modos.enCodigoFuente,
@@ -919,7 +965,7 @@ const unregisterCommands = registerCommands({
     const index = items.findIndex((tab) => tab.id === tabs.active().id);
     void switchTab(items[(index + direction + items.length) % items.length].id);
   },
-  save: (saveAs) => void persist(saveAs),
+  save: (saveAs) => void guardarAMano(saveAs),
   export: () => void exportHtml(exportContext()),
   print: () => printDocument(exportContext()),
   github: showGithub,
@@ -976,6 +1022,7 @@ const desktopReady = registerDesktopIntegration({
   },
   openFile: (path) => void loadPath(path),
   beforeClose: async () => {
+    versiones.flush();
     while (tabs.dirtyTabs().length > 0) {
       const pending = tabs.dirtyTabs()[0];
       await switchTab(pending.id);
@@ -985,6 +1032,9 @@ const desktopReady = registerDesktopIntegration({
       void saveCurrentSession();
     }
     await saveCurrentSession();
+    // Tras destruir la ventana, una escritura a medias se pierde. Se espera,
+    // pero con tope: si el disco no contesta, el historial no retiene el cierre.
+    await Promise.race([flushHistory(), new Promise((resolve) => window.setTimeout(resolve, 3000))]);
     return true;
   },
 }).catch((error) => console.error("No se pudo inicializar la integración de escritorio", error));

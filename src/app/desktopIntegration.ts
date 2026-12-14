@@ -22,13 +22,26 @@ export async function registerDesktopIntegration(options: DesktopIntegrationOpti
   ]);
   const appWindow = getCurrentWindow();
   let closing = false;
+  /**
+   * Ya se está preparando el cierre: preguntando por cambios o esperando a
+   * que el historial y la sesión lleguen al disco. Un segundo clic en cerrar
+   * entonces se ignora; si pasara, cerraría sin esperar o preguntaría dos
+   * veces. No vale marcar `closing` antes: ese deja cerrar sin más.
+   */
+  let preparando = false;
 
   await appWindow.onCloseRequested(async (event) => {
     if (closing) return;
     event.preventDefault();
-    if (!(await options.beforeClose())) return;
-    closing = true;
-    await appWindow.destroy();
+    if (preparando) return;
+    preparando = true;
+    try {
+      if (!(await options.beforeClose())) return;
+      closing = true;
+      await appWindow.destroy();
+    } finally {
+      preparando = false;
+    }
   });
 
   const startup = await invoke<string | null>("startup_file");
