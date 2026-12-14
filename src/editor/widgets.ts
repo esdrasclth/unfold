@@ -1,5 +1,5 @@
 import { EditorView, WidgetType } from "@codemirror/view";
-import { parseTableLines, type TableContext, type TableLine } from "./tables.ts";
+import { cellDisplayText, parseTableLines, type TableContext, type TableLine } from "./tables.ts";
 
 /** Viñeta redonda que sustituye al `-`, `*` o `+` de una lista. */
 export class BulletWidget extends WidgetType {
@@ -186,7 +186,7 @@ export class TableWidget extends WidgetType {
       const tr = document.createElement("tr");
       for (const [index, cell] of row.cells.entries()) {
         const el = document.createElement(tag);
-        renderInline(text(cell).trim(), el);
+        renderInline(cellDisplayText(text(cell).trim()), el);
         el.style.textAlign = aligns[index] ?? "left";
         // Guardamos dónde empieza la celda en el documento real.
         el.dataset.from = String(cell.from);

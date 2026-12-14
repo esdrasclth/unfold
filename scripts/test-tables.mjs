@@ -11,7 +11,7 @@ import { EditorView } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { buildTables, livePreview } from "../src/editor/livePreview.ts";
-import { nextCell, nextRow, previousCell, tableAt } from "../src/editor/tables.ts";
+import { cellDisplayText, nextCell, nextRow, previousCell, tableAt } from "../src/editor/tables.ts";
 
 function estado(doc, anchor = doc.length, head = anchor) {
   const state = EditorState.create({
@@ -322,6 +322,20 @@ const TABLA = "| a | b |\n| - | - |\n| 1 | 2 |";
   assert.ok(ultima[0].from <= ultima[0].to);
   assert.equal(st.doc.sliceString(ultima[0].from - 2, ultima[0].from), "| ", "tras el primer espacio");
   assert.equal(seleccion(ejecutar(previousCell, st)), "");
+}
+
+
+// ── `\|` en una celda se muestra como `|` ───────────────────────────────────
+{
+  assert.equal(cellDisplayText("a \\| b"), "a | b");
+  assert.equal(cellDisplayText("`x \\|\\| y`"), "`x || y`", "también dentro de código");
+  assert.equal(cellDisplayText("sin barras"), "sin barras");
+  // La barra escapada no parte la celda, y lo que se dibuja es la barra sola.
+  const doc = "| a \\| b | c |\n| - | - |\n| 1 | 2 |";
+  const st = estado(doc, 0);
+  const cabecera = tableAt(st, 2).rows[0].cells;
+  assert.equal(cabecera.length, 2);
+  assert.equal(cellDisplayText(texto(st, cabecera[0])), "a | b");
 }
 
 console.log("tablas: ok");

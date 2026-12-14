@@ -86,6 +86,16 @@ function cellsOfLine(text: string, offset: number): TableCell[] {
 }
 
 /**
+ * El texto que una celda muestra. En GFM `\|` es la forma de escribir una barra
+ * dentro de una celda sin cerrarla, y se lee como `|` incluso dentro de un
+ * código en línea: el escape sólo existe para la tabla, así que se deshace
+ * antes de interpretar nada más.
+ */
+export function cellDisplayText(raw: string): string {
+  return raw.replaceAll("\\|", "|");
+}
+
+/**
  * La celda entre `start` y `end` de la línea, sin el relleno. Una celda en
  * blanco no tiene contenido que acotar: quitarle el relleno por los dos lados
  * daba un rango al revés (`from > to`) y Tab no la encontraba. Se queda en un
