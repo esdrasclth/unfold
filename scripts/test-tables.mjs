@@ -11,7 +11,9 @@ import { EditorView } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { buildTables, livePreview } from "../src/editor/livePreview.ts";
-import { cellDisplayText, nextCell, nextRow, previousCell, tableAt } from "../src/editor/tables.ts";
+import { TableWidget } from "../src/editor/widgets.ts";
+import { parseHTML } from "linkedom";
+import { cellDisplayText, nextCell, nextRow, previousCell, tableAt, tableSource } from "../src/editor/tables.ts";
 
 function estado(doc, anchor = doc.length, head = anchor) {
   const state = EditorState.create({
@@ -34,6 +36,7 @@ function tablas(doc, cursor) {
       source: value.spec.widget.source,
       widgetFrom: value.spec.widget.from,
       context: value.spec.widget.context,
+      marker: value.spec.widget.marker,
     });
   });
   return salida;
@@ -421,6 +424,90 @@ const TABLA = "| a | b |\n| - | - |\n| 1 | 2 |";
   assert.equal(s.selection.main.head, cabecera[1].from, "Tab llega a la celda vacía");
   s = ejecutar(nextCell, s);
   assert.equal(seleccion(s), "1");
+}
+
+
+// ── Tabla en la línea del ítem: conserva su número o su viñeta ──────────────
+{
+  const nodoTabla = (state) => {
+    let nodo = null;
+    ensureSyntaxTree(state, state.doc.length, 5000).iterate({
+      enter: (n) => {
+        if (!nodo && n.name === "Table") nodo = n.node;
+      },
+    });
+    return nodo;
+  };
+  const casos = [
+    ["1. | g | h |\n   | - | - |\n   | 1 | 2 |\n", { text: "1.", ordered: true }],
+    ["7) | g | h |\n   | - | - |\n   | 1 | 2 |\n", { text: "7)", ordered: true }],
+    ["- | a | b |\n  | - | - |\n  | 1 | 2 |\n", { text: "-", ordered: false }],
+    ["> - | a | b |\n>   | - | - |\n>   | 1 | 2 |\n", { text: "-", ordered: false }],
+    ["- x\n  - | a | b |\n    | - | - |\n    | 1 | 2 |\n", { text: "-", ordered: false }],
+  ];
+  for (const [doc, marcador] of casos) {
+    const [tabla] = tablas(doc, doc.length);
+    assert.deepEqual(tabla.marker, marcador, `widget: ${JSON.stringify(doc)}`);
+    // Lo mismo por el camino del nodo (el del parche al mover el cursor).
+    assert.deepEqual(tableSource(estado(doc), nodoTabla(estado(doc))).marker, marcador);
+  }
+
+  // Bajo el ítem, con el marcador en otra línea, o fuera de listas: nada.
+  for (const doc of [
+    "- ítem\n\n  | a | b |\n  | - | - |\n  | 1 | 2 |\n",
+    "1. ítem\n\n   | a | b |\n   | - | - |\n   | 1 | 2 |\n",
+    "> | a | b |\n> | - | - |\n> | 1 | 2 |\n",
+    `${TABLA}\n`,
+  ]) {
+    assert.equal(tablas(doc, doc.length)[0].marker, null, JSON.stringify(doc));
+  }
+
+  // Con otro marcador, el widget es otro aunque la tabla sea la misma.
+  const lineas = [{ from: 3, text: "| a |" }];
+  const ctx = { quoted: false, lists: 1 };
+  assert.ok(!new TableWidget(lineas, ctx, { text: "1.", ordered: true }).eq(new TableWidget(lineas, ctx, { text: "2.", ordered: true })));
+  assert.ok(new TableWidget(lineas, ctx, { text: "1.", ordered: true }).eq(new TableWidget(lineas, ctx, { text: "1.", ordered: true })));
+}
+
+// ── El DOM del widget: marcador a la izquierda y el clic en su celda ────────
+{
+  const { document, Event } = parseHTML("<!doctype html><html><body></body></html>");
+  globalThis.document = document;
+  const dibujar = (doc) => {
+    let widget = null;
+    buildTables(estado(doc)).between(0, doc.length, (_f, _t, v) => (widget = v.spec.widget));
+    const despachos = [];
+    const vista = { dispatch: (spec) => despachos.push(spec), focus: () => {} };
+    return { dom: widget.toDOM(vista), despachos };
+  };
+  const pulsar = (el) => {
+    const evento = new Event("mousedown", { bubbles: true, cancelable: true });
+    el.dispatchEvent(evento);
+  };
+
+  const numerada = "Antes\n\n1. | g | h |\n   | - | - |\n   | 1 | 2 |\n";
+  const { dom, despachos } = dibujar(numerada);
+  assert.ok(dom.classList.contains("has-marker"));
+  const marca = dom.querySelector(".cm-md-table-marker");
+  assert.equal(marca.textContent, "1.", "el número tal cual del archivo");
+  assert.equal(dom.firstChild, marca, "a la izquierda de la tabla");
+  assert.ok(dom.querySelector(".cm-md-table-scroll table"));
+
+  for (const [celda, esperado] of [["g", "g"], ["h", "h"], ["2", "2"]]) {
+    const el = [...dom.querySelectorAll("th, td")].find((c) => c.textContent === celda);
+    pulsar(el);
+    const { anchor, head } = despachos.at(-1).selection;
+    assert.equal(numerada.slice(anchor, head), esperado, `el clic en «${celda}» cae en su celda`);
+  }
+
+  const vinyeta = dibujar("- | a | b |\n  | - | - |\n  | 1 | 2 |\n").dom;
+  assert.ok(vinyeta.querySelector(".cm-md-table-marker .cm-md-bullet"), "la viñeta de la vista viva");
+
+  const sinMarca = dibujar("- ítem\n\n  | a | b |\n  | - | - |\n  | 1 | 2 |\n").dom;
+  assert.ok(!sinMarca.classList.contains("has-marker"));
+  assert.equal(sinMarca.querySelector(".cm-md-table-marker"), null);
+  assert.equal(sinMarca.firstChild.tagName, "TABLE");
+  delete globalThis.document;
 }
 
 console.log("tablas: ok");
