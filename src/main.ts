@@ -36,6 +36,8 @@ async function revealWindow(): Promise<void> {
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   const appWindow = getCurrentWindow();
   await appWindow.show();
+  // Marca para medir el arranque desde fuera (CDP): momento en que la ventana ya es visible.
+  performance.mark("unfold:visible");
   await appWindow.setFocus();
 }
 
@@ -47,6 +49,8 @@ void bootstrap(app)
     // Sólo mostramos la aplicación cuando el primer estado (incluida la
     // restauración de sesión) ya está listo, evitando el parpadeo inicial.
     app.dataset.ready = "true";
+    // Marca para medir el arranque desde fuera (CDP): estado inicial listo.
+    performance.mark("unfold:listo");
     revealWindow().catch((error) => {
       // Si falla, Rust acaba mostrándola igualmente por su cuenta.
       console.error("No se pudo mostrar la ventana", error);
