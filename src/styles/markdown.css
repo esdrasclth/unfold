@@ -417,3 +417,35 @@ body.following-links .cm-md-link {
 .cm-md-mermaid { display: flex; justify-content: center; overflow: auto; margin: 1rem 0; padding: .75rem; border: 1px solid var(--borde, #e0ddd6); border-radius: 10px; background: var(--superficie, #fff); }
 .cm-md-mermaid svg { max-width: 100%; height: auto; }
 .cm-md-mermaid.is-error { justify-content: flex-start; color: #b53b32; font-size: .9em; }
+
+/* --- Tablas dentro de citas y listas --------------------------------------- */
+
+/*
+ * El widget sustituye las líneas enteras, `> ` y sangría incluidos, así que la
+ * línea pierde su decoración de cita o de lista. La tabla la repone por su
+ * cuenta para no parecer salida del contenedor: en una lista, la sangría de su
+ * contenido; en una cita, la misma barra y el mismo aire que `.cm-md-quote`.
+ * El margen vertical pasa a relleno en la cita para que la barra no se corte.
+ */
+.cm-md-table.is-listed {
+  margin-left: calc(4px + var(--md-table-lists, 1) * 1.15em);
+}
+
+.cm-md-table.is-quoted {
+  position: relative;
+  margin-top: 0;
+  margin-bottom: 0;
+  padding: 0.7em 0 0.7em calc(4px + 1.15em);
+}
+
+.cm-md-table.is-quoted::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0.45;
+}

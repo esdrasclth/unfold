@@ -18,6 +18,37 @@ export interface TableModel {
   from: number;
   to: number;
   rows: TableRow[];
+  /**
+   * Lo que precede a las filas dentro de una cita o una lista (`> `, la sangría
+   * del ítem). Una fila nueva lo repite para seguir dentro del contenedor.
+   */
+  prefix: string;
+}
+
+/** Una línea de la tabla ya sin el prefijo de su contenedor. */
+export interface TableLine {
+  /** Posición absoluta en el documento del primer carácter de `text`. */
+  from: number;
+  text: string;
+}
+
+/** Dónde vive la tabla: lo que el widget necesita para no perder el contexto. */
+export interface TableContext {
+  /** Está dentro de al menos una cita. */
+  quoted: boolean;
+  /** Cuántas listas la contienen. */
+  lists: number;
+}
+
+/** Una tabla localizada en el documento, lista para dibujar o navegar. */
+export interface TableSource {
+  /** Desde el principio de su primera línea, prefijo incluido. */
+  from: number;
+  /** Hasta el final de su última línea. */
+  to: number;
+  lines: TableLine[];
+  context: TableContext;
+  prefix: string;
 }
 
 const DELIMITER_ROW = /^[\s|:-]+$/;
@@ -60,22 +91,95 @@ function cellsOfLine(text: string, offset: number): TableCell[] {
   return cells;
 }
 
+/**
+ * Construye el modelo a partir de las líneas ya sin prefijo. Cada línea trae
+ * su posición absoluta, así que las celdas caen en el documento real aunque
+ * entre una línea y la siguiente haya un `> ` o una sangría que no cuentan.
+ */
+export function parseTableLines(lines: readonly TableLine[], prefix = ""): TableModel {
+  const rows: TableRow[] = [];
+  for (const line of lines) {
+    if (line.text.trim().length === 0) continue;
+    rows.push({
+      cells: cellsOfLine(line.text, line.from),
+      delimiter: DELIMITER_ROW.test(line.text) && line.text.includes("-"),
+    });
+  }
+  const first = lines[0];
+  const last = lines[lines.length - 1];
+  return {
+    from: first?.from ?? 0,
+    to: last ? last.from + last.text.length : 0,
+    rows,
+    prefix,
+  };
+}
+
+/** Parte un texto de tabla sin prefijos en líneas con su posición absoluta. */
+export function splitTableSource(source: string, from: number): TableLine[] {
+  const lines: TableLine[] = [];
+  let offset = from;
+  for (const text of source.split("\n")) {
+    lines.push({ from: offset, text });
+    offset += text.length + 1;
+  }
+  return lines;
+}
+
 /** Construye el modelo de una tabla a partir de su texto fuente. */
 export function parseTableSource(source: string, from: number): TableModel {
-  const rows: TableRow[] = [];
-  let offset = from;
+  return parseTableLines(splitTableSource(source, from));
+}
 
-  for (const line of source.split("\n")) {
-    if (line.trim().length > 0) {
-      rows.push({
-        cells: cellsOfLine(line, offset),
-        delimiter: DELIMITER_ROW.test(line) && line.includes("-"),
-      });
-    }
-    offset += line.length + 1;
+const LISTS = new Set(["BulletList", "OrderedList"]);
+
+/**
+ * Localiza las líneas de un nodo `Table`. En una tabla de primer nivel son las
+ * líneas enteras, como siempre. Dentro de una cita o de una lista, cada línea
+ * empieza donde el analizador dice que empieza su fila: el hijo directo de
+ * `Table` en esa línea (cabecera, delimitador o fila) ya viene detrás del `> `,
+ * de la sangría de continuación o, en la primera línea, del marcador de lista.
+ * Así no se reinterpreta a mano la sintaxis de los contenedores.
+ */
+export function tableSource(state: EditorState, node: SyntaxNode): TableSource {
+  const doc = state.doc;
+  const first = doc.lineAt(node.from);
+  const last = doc.lineAt(node.to);
+  const context: TableContext = { quoted: false, lists: 0 };
+  for (let up = node.parent; up; up = up.parent) {
+    if (up.name === "Blockquote") context.quoted = true;
+    else if (LISTS.has(up.name)) context.lists++;
   }
 
-  return { from, to: offset - 1, rows };
+  if (!node.parent || node.parent.name === "Document") {
+    return {
+      from: first.from,
+      to: last.to,
+      lines: splitTableSource(doc.sliceString(first.from, last.to), first.from),
+      context,
+      prefix: "",
+    };
+  }
+
+  const starts = new Map<number, number>();
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (child.name === "QuoteMark") continue;
+    const number = doc.lineAt(child.from).number;
+    if (!starts.has(number)) starts.set(number, child.from);
+  }
+
+  const lines: TableLine[] = [];
+  for (let number = first.number; number <= last.number; number++) {
+    const line = doc.line(number);
+    const start = number === first.number ? node.from : (starts.get(number) ?? line.from);
+    lines.push({ from: start, text: doc.sliceString(start, line.to) });
+  }
+
+  // La fila nueva copia el prefijo de la última línea, que siempre es de
+  // continuación: el marcador de lista de la primera no se repite.
+  const tail = lines[lines.length - 1];
+  const prefix = last.number === first.number ? "" : doc.sliceString(last.from, tail.from);
+  return { from: first.from, to: last.to, lines, context, prefix };
 }
 
 /** Nodo `Table` que contiene la posición dada, si lo hay. */
@@ -91,9 +195,13 @@ function tableNodeAt(state: EditorState, pos: number): SyntaxNode | null {
 export function tableAt(state: EditorState, pos: number): TableModel | null {
   const node = tableNodeAt(state, pos);
   if (!node) return null;
-  const first = state.doc.lineAt(node.from);
-  const last = state.doc.lineAt(node.to);
-  return parseTableSource(state.doc.sliceString(first.from, last.to), first.from);
+  const source = tableSource(state, node);
+  return parseTableLines(source.lines, source.prefix);
+}
+
+/** Fila vacía para añadir al final, con el prefijo del contenedor delante. */
+function blankRow(table: TableModel, columns: number): string {
+  return `\n${table.prefix}| ${Array.from({ length: columns }, () => " ").join("| ")}|`;
 }
 
 /** Aplana la tabla a la secuencia de celdas navegables, en orden de lectura. */
@@ -131,12 +239,12 @@ function moveBy(step: number): StateCommand {
     // Tabulando más allá de la última celda, añadimos una fila nueva.
     if (index >= cells.length) {
       const columns = table.rows.find((row) => !row.delimiter)?.cells.length ?? 1;
-      const blank = `\n| ${Array.from({ length: columns }, () => " ").join("| ")}|`;
+      const blank = blankRow(table, columns);
       const insertAt = table.to;
       dispatch(
         state.update({
           changes: { from: insertAt, insert: blank },
-          selection: EditorSelection.cursor(insertAt + 3),
+          selection: EditorSelection.cursor(insertAt + 3 + table.prefix.length),
           scrollIntoView: true,
           userEvent: "input.table",
         }),
@@ -172,11 +280,11 @@ export const nextRow: StateCommand = ({ state, dispatch }) => {
   }
 
   const columns = body[0]?.cells.length ?? 1;
-  const blank = `\n| ${Array.from({ length: columns }, () => " ").join("| ")}|`;
+  const blank = blankRow(table, columns);
   dispatch(
     state.update({
       changes: { from: table.to, insert: blank },
-      selection: EditorSelection.cursor(table.to + 3),
+      selection: EditorSelection.cursor(table.to + 3 + table.prefix.length),
       scrollIntoView: true,
       userEvent: "input.table",
     }),
