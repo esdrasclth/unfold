@@ -439,6 +439,8 @@ body.following-links .cm-md-footnote-ref {
 .cm-md-footnote-num {
   color: var(--accent);
   margin-right: 0.4em;
+}
+
 /* --- Tablas dentro de citas y listas --------------------------------------- */
 
 /*
