@@ -16,8 +16,10 @@ globalThis.window = {};
 
 // Dinámico y no estático: los `import` se elevan por encima de la línea de
 // arriba, y el módulo miraría `window` antes de que exista.
-const { clearHistory, historyKey, loadHistory, recordVersion, resetHistory, versionsFor } =
-  await import("../src/history.ts");
+const {
+  clearHistory, flushHistory, historyKey, loadHistory, recordVersion, renameHistory, resetHistory, versionsFor,
+} = await import("../src/history.ts");
+const { PAUSA_MS, VersionScheduler } = await import("../src/historyScheduler.ts");
 
 function almacenEnMemoria(inicial = null) {
   const valores = new Map();
@@ -177,4 +179,238 @@ assert.equal(historyKey(null, "Sin título"), "untitled:Sin título");
   await asentar();
 }
 
-console.log("22 de 22 pruebas de historial correctas");
+// ── Renombrar una clave conserva sus versiones ─────────────────────────────
+// Un documento sin título cambia de clave al cambiar su primera línea; antes
+// el historial se quedaba abandonado bajo el título viejo.
+{
+  resetHistory();
+  const almacen = almacenEnMemoria();
+  await loadHistory(almacen);
+  recordVersion("untitled:Hola", "Hola\nuno", almacen);
+  recordVersion("untitled:Hola", "Hola\ndos", almacen);
+
+  assert.equal(renameHistory("untitled:Hola", "untitled:Hola mundo", almacen), true);
+  await flushHistory();
+  assert.deepEqual(versionsFor("untitled:Hola"), [], "la clave vieja no queda huérfana");
+  assert.deepEqual(
+    versionsFor("untitled:Hola mundo").map((v) => v.content),
+    ["Hola\ndos", "Hola\nuno"],
+    "las versiones pasan enteras y en orden",
+  );
+  const enDisco = JSON.parse(almacen.crudo());
+  assert.deepEqual(Object.keys(enDisco), ["untitled:Hola mundo"], "y así queda en disco");
+
+  // Del título a la ruta, en el primer guardado.
+  assert.equal(renameHistory("untitled:Hola mundo", "C:\\notas\\hola.md", almacen), true);
+  assert.equal(versionsFor("C:\\notas\\hola.md").length, 2);
+}
+
+// ── Renombrar sobre una clave ocupada no pierde nada ───────────────────────
+{
+  resetHistory();
+  const almacen = almacenEnMemoria();
+  await loadHistory(almacen);
+  recordVersion("untitled:Notas", "Notas\nde un documento", almacen);
+  recordVersion("untitled:Borrador", "Borrador\nde otro", almacen);
+  await flushHistory();
+  const escrituras = almacen.escrituras;
+
+  assert.equal(renameHistory("untitled:Borrador", "untitled:Notas", almacen), false, "no se mueve");
+  assert.equal(versionsFor("untitled:Notas").length, 1, "las del otro documento no se pisan");
+  assert.equal(versionsFor("untitled:Notas")[0].content, "Notas\nde un documento");
+  assert.equal(versionsFor("untitled:Borrador").length, 1, "y las propias siguen donde estaban");
+  await flushHistory();
+  assert.equal(almacen.escrituras, escrituras, "sin tocar el disco");
+
+  // Nada que mover, o la misma clave: tampoco se escribe.
+  assert.equal(renameHistory("untitled:Nada", "untitled:Otra", almacen), false);
+  assert.equal(renameHistory("untitled:Notas", "untitled:Notas", almacen), false);
+  await flushHistory();
+  assert.equal(almacen.escrituras, escrituras);
+}
+
+// ── Sin haber cargado no se renombra: se escribiría un historial vacío ─────
+{
+  resetHistory();
+  const almacen = almacenEnMemoria(JSON.stringify({ "untitled:A": [{ id: "1", savedAt: 1, content: "a" }] }));
+  assert.equal(renameHistory("untitled:A", "untitled:B", almacen), false);
+  await flushHistory();
+  assert.equal(almacen.escrituras, 0);
+}
+
+// ── El formato de antes se sigue leyendo y se puede seguir grabando ────────
+{
+  resetHistory();
+  const viejo = { "C:\\a.md": [{ id: "x", savedAt: 1700000000000, content: "de antes" }] };
+  const almacen = almacenEnMemoria(JSON.stringify(viejo));
+  await loadHistory(almacen);
+  assert.equal(versionsFor("C:\\a.md")[0].content, "de antes");
+  recordVersion("C:\\a.md", "de ahora", almacen);
+  await flushHistory();
+  assert.deepEqual(
+    JSON.parse(almacen.crudo())["C:\\a.md"].map((v) => v.content),
+    ["de ahora", "de antes"],
+  );
+}
+
+// ── `flushHistory` espera a la última escritura, también a las encoladas ───
+{
+  resetHistory();
+  const resolver = [];
+  let terminadas = 0;
+  const almacen = {
+    read: async () => null,
+    write: () => new Promise((resolve) => resolver.push(() => { terminadas += 1; resolve(); })),
+  };
+  await loadHistory(almacen);
+  recordVersion("doc", "primera", almacen);
+  recordVersion("doc", "segunda", almacen);
+
+  let esperado = false;
+  const espera = flushHistory().then(() => { esperado = true; });
+  await asentar();
+  assert.equal(esperado, false, "no termina con escrituras en curso");
+  resolver.shift()();
+  await asentar();
+  // Una tercera llega mientras se espera: también hay que esperarla.
+  recordVersion("doc", "tercera", almacen);
+  resolver.shift()();
+  await asentar();
+  assert.equal(esperado, false, "ni con una encolada durante la espera");
+  resolver.shift()();
+  await espera;
+  assert.equal(terminadas, 3, "termina cuando ha terminado todo");
+}
+
+// ── Una escritura fallida no deja `flushHistory` colgado ni roto ───────────
+{
+  resetHistory();
+  const almacen = { read: async () => null, write: async () => { throw new Error("disco lleno"); } };
+  await loadHistory(almacen);
+  const error = console.error;
+  console.error = () => {};
+  try {
+    recordVersion("doc", "algo", almacen);
+    await flushHistory();
+  } finally {
+    console.error = error;
+  }
+  assert.equal(versionsFor("doc").length, 1, "en memoria sigue estando");
+}
+
+// ── Cuándo se graba: una versión por pausa de treinta segundos ─────────────
+{
+  /** Reloj de mentira: el tiempo sólo avanza cuando la prueba lo dice. */
+  function relojFalso() {
+    let ahora = 0;
+    let siguiente = 1;
+    const pendientes = new Map();
+    return {
+      setTimeout(accion, ms) {
+        const id = siguiente++;
+        pendientes.set(id, { cuando: ahora + ms, accion });
+        return id;
+      },
+      clearTimeout(id) { pendientes.delete(id); },
+      avanzar(ms) {
+        ahora += ms;
+        for (const [id, t] of [...pendientes].sort((a, b) => a[1].cuando - b[1].cuando)) {
+          if (t.cuando <= ahora && pendientes.has(id)) {
+            pendientes.delete(id);
+            t.accion();
+          }
+        }
+      },
+      activos: () => pendientes.size,
+    };
+  }
+
+  // Escribir sin parar no graba; treinta segundos quieto graba una.
+  {
+    const reloj = relojFalso();
+    const grabadas = [];
+    const versiones = new VersionScheduler((tab) => grabadas.push(tab), reloj);
+    for (let n = 0; n < 100; n += 1) {
+      versiones.changed(1);
+      reloj.avanzar(1000);
+    }
+    assert.deepEqual(grabadas, [], "cien pulsaciones seguidas no son ninguna versión");
+    reloj.avanzar(PAUSA_MS - 1001);
+    assert.deepEqual(grabadas, [], "a un pelo de la pausa, todavía no");
+    reloj.avanzar(1);
+    assert.deepEqual(grabadas, [1], "pasada la pausa, una");
+    reloj.avanzar(PAUSA_MS * 3);
+    assert.deepEqual(grabadas, [1], "y sólo una: sin cambios no hay más");
+    assert.equal(versiones.pending(), null);
+  }
+
+  // Guardar a mano o cambiar de pestaña graba ya, sin esperar la pausa.
+  {
+    const reloj = relojFalso();
+    const grabadas = [];
+    const versiones = new VersionScheduler((tab) => grabadas.push(tab), reloj);
+    versiones.changed(1);
+    reloj.avanzar(2000);
+    versiones.flush();
+    assert.deepEqual(grabadas, [1], "graba en el momento");
+    assert.equal(reloj.activos(), 0, "y el temporizador queda vaciado");
+    reloj.avanzar(PAUSA_MS);
+    assert.deepEqual(grabadas, [1], "no vuelve a grabar al cumplirse la pausa");
+    versiones.flush();
+    assert.deepEqual(grabadas, [1], "sin nada pendiente, grabar ya no hace nada");
+  }
+
+  // La versión es de la pestaña donde se escribió, no de la que esté delante.
+  {
+    const reloj = relojFalso();
+    const grabadas = [];
+    const versiones = new VersionScheduler((tab) => grabadas.push(tab), reloj);
+    versiones.changed(1);
+    versiones.changed(2);
+    assert.deepEqual(grabadas, [1], "escribir en otra pestaña cierra la versión de la anterior");
+    reloj.avanzar(PAUSA_MS);
+    assert.deepEqual(grabadas, [1, 2], "y la nueva lleva su propia pausa");
+  }
+
+  // Cerrar una pestaña sólo corta la pausa si lo pendiente es suyo.
+  {
+    const reloj = relojFalso();
+    const grabadas = [];
+    const versiones = new VersionScheduler((tab) => grabadas.push(tab), reloj);
+    versiones.changed(1);
+    versiones.flush(2);
+    assert.deepEqual(grabadas, [], "cerrar la 2 no graba la 1");
+    assert.equal(versiones.pending(), 1);
+    versiones.flush(1);
+    assert.deepEqual(grabadas, [1], "cerrar la 1 sí");
+  }
+}
+
+// ── Las dos piezas juntas: treinta como máximo aunque se escriba horas ─────
+{
+  resetHistory();
+  const almacen = almacenEnMemoria();
+  await loadHistory(almacen);
+  let ahora = 0;
+  const timers = new Map();
+  const reloj = {
+    setTimeout: (accion, ms) => { const id = Symbol(); timers.set(id, { cuando: ahora + ms, accion }); return id; },
+    clearTimeout: (id) => timers.delete(id),
+  };
+  let texto = "";
+  const versiones = new VersionScheduler(() => recordVersion("doc", texto, almacen), reloj);
+  for (let pausa = 0; pausa < 50; pausa += 1) {
+    for (let tecla = 0; tecla < 20; tecla += 1) {
+      texto += "x";
+      versiones.changed(1);
+    }
+    ahora += PAUSA_MS;
+    for (const [id, t] of timers) if (t.cuando <= ahora) { timers.delete(id); t.accion(); }
+  }
+  await flushHistory();
+  assert.equal(versionsFor("doc").length, 30, "cincuenta pausas dejan treinta versiones");
+  assert.equal(versionsFor("doc")[0].content.length, 1000, "la más reciente es la última pausa");
+  assert.ok(almacen.escrituras <= 50, "una escritura por pausa, no por pulsación");
+}
+
+console.log("61 de 61 pruebas de historial correctas");
