@@ -179,5 +179,34 @@ const conClase = (lista, texto, clase) =>
   }
 }
 
-console.log("18 de 18 pruebas de vista previa en vivo correctas");
+// -- Las URL sueltas no se ocultan: son el texto, no sintaxis ---------------
+{
+  const casos = [
+    ["Mira https://unfold.brandsofts.com hoy.\n\nOtra linea.\n", "https://unfold.brandsofts.com"],
+    ["Mira www.ejemplo.com hoy.\n\nOtra linea.\n", "www.ejemplo.com"],
+    ["Escribe a a@b.com hoy.\n\nOtra linea.\n", "a@b.com"],
+    ["Mira <https://x.org> hoy.\n\nOtra linea.\n", "https://x.org"],
+  ];
+  for (const [doc, url] of casos) {
+    const lista = decoraciones(doc, doc.length);
+    assert.ok(!oculto(lista, url), `${url} suelta no se oculta con el cursor fuera`);
+    assert.ok(
+      !lista.some((d) => d.oculta && d.from <= doc.indexOf(url) && d.to >= doc.indexOf(url) + url.length),
+      `ningun reemplazo cubre ${url}`,
+    );
+    assert.ok(conClase(lista, url, "cm-md-link"), `${url} lleva la marca de enlace`);
+  }
+  // La puntuacion final la excluye GFM: no entra en la marca.
+  const punto = decoraciones("Mira https://x.com. Fin\n\nOtra.\n", 30);
+  assert.ok(conClase(punto, "https://x.com", "cm-md-link"), "el punto final queda fuera del enlace");
+}
+
+// -- ...y un enlace normal sigue ocultando su direccion ---------------------
+{
+  const doc = "Mira [texto](https://x.org) hoy.\n\nOtra linea.\n";
+  const lista = decoraciones(doc, doc.length);
+  assert.ok(oculto(lista, "https://x.org"), "la URL de [texto](url) se oculta con el cursor fuera");
+}
+
+console.log("20 de 20 pruebas de vista previa en vivo correctas");
 
