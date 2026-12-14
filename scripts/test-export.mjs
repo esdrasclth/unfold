@@ -96,6 +96,14 @@ if (slugify("Cómo empezar") !== "como-empezar") {
   passed++;
 }
 
+{
+  // Una nota citada dos veces conserva su número (y su enlace), no pasa a ser la siguiente.
+  const html = markdownToHtml("Uno[^b] dos[^a] otra vez[^b].\n\n[^a]: A\n[^b]: B");
+  const numeros = [...html.matchAll(/href="#fn-(\w+)">(\d+)</g)].map((x) => x[1] + x[2]).join(",");
+  if (numeros === "b1,a2,b1") passed++;
+  else failures.push({ name: "nota al pie repetida reutiliza su número", expected: "b1,a2,b1", actual: numeros });
+}
+
 console.log(`${passed} de ${passed + failures.length} pruebas de exportación correctas`);
 for (const failure of failures) {
   console.log(`\n[FALLA] ${failure.name}`);
