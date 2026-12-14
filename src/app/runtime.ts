@@ -293,8 +293,14 @@ function grabarVersion(tabId: number): void {
  * Guardar pedido por el usuario: además de escribir el archivo, cierra una
  * versión. Después del guardado, para que en el primero ya vaya a la clave
  * de la ruta. El autoguardado llama a `persist` directamente y no graba.
+ *
+ * Con «Guardar como» de un archivo que ya tenía ruta es al revés: lo pendiente
+ * se escribió sobre el original y se graba antes, bajo su ruta; la nueva
+ * empieza su propio historial.
  */
 async function guardarAMano(saveAs: boolean): Promise<boolean> {
+  const tab = tabs.active();
+  if (saveAs && tab.path) versiones.flush(tab.id);
   const guardado = await persist(saveAs);
   versiones.flush();
   return guardado;
@@ -306,7 +312,9 @@ const watcher = new FileWatcher({
   currentContent: () => view.state.doc.toString(),
   isDirty: () => session.dirty,
   onReload: (content) => {
-    // Sin cambios locales que perder, adoptamos el disco sin preguntar.
+    // Sin cambios locales que perder, adoptamos el disco sin preguntar. Lo que
+    // había queda antes como versión, por si la otra aplicación lo estropeó.
+    versiones.flush(tabs.active().id);
     editorController.replaceDocument(content);
     session.dirty = false;
     renderHeader();
@@ -326,6 +334,9 @@ const watcher = new FileWatcher({
 function resolveConflict(keepMine: boolean): void {
   tabConflicts.delete(tabs.active().id);
   if (!keepMine && conflictContent !== null) {
+    // Lo mío se descarta: como al «Descartar» una pestaña, queda en el
+    // historial antes de reemplazarlo.
+    versiones.flush(tabs.active().id);
     editorController.replaceDocument(conflictContent);
     session.dirty = false;
     renderStats(conflictContent);
