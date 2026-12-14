@@ -309,6 +309,13 @@ export function buildDecorations(
         if (name === "LinkMark" || name === "URL" || name === "LinkTitle") {
           const parent = node.node.parent;
           if (parent?.name === "Image") return; // ya sustituido por el widget
+          // Un URL que no cuelga de `[texto](…)` es la dirección misma, no
+          // sintaxis: URL suelta de GFM (`https://…`, `www.…`, correo) o la de
+          // `<…>`. Ocultarla borraría el texto del documento; se pinta como enlace.
+          if (name === "URL" && parent?.name !== "Link") {
+            decorations.push(inlineMark.link.range(node.from, node.to));
+            return;
+          }
           if (parent && !touches(parent.from, parent.to)) {
             conceal(node.from, node.to);
           } else if (name === "URL") {
