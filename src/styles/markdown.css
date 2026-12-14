@@ -449,3 +449,15 @@ body.following-links .cm-md-link {
   background: var(--accent);
   opacity: 0.45;
 }
+
+/*
+ * Cita y lista a la vez (`> - | a |`, o una cita dentro de un ítem): la barra
+ * de las líneas vecinas se dibuja siempre a 4px del borde de la línea, sea
+ * cual sea su sangría, así que aquí tampoco puede moverse. La sangría de la
+ * lista pasa del margen, que arrastraría la barra, al relleno: sangra sólo la
+ * tabla.
+ */
+.cm-md-table.is-quoted.is-listed {
+  margin-left: 0;
+  padding-left: calc(4px + 1.15em + var(--md-table-lists, 1) * 1.15em);
+}
