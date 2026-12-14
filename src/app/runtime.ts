@@ -965,7 +965,10 @@ view.dom.addEventListener("contextmenu", (event) => {
 });
 window.addEventListener("resize", closeMarkdownMenu);
 
-void registerDesktopIntegration({
+// Se espera al final de `bootstrap`, no aquí: el resto del arranque no
+// depende de ella, pero la ventana no debe mostrarse hasta que la sesión
+// esté restaurada, o se vería el armazón vacío y luego los documentos de golpe.
+const desktopReady = registerDesktopIntegration({
   initialize: prepararEstado,
   startupFile: async (startup) => {
     if (startup) await loadPath(startup);
@@ -1018,4 +1021,6 @@ if (changelogRaw) {
 }
 
 window.addEventListener("beforeunload", unregisterCommands);
+
+await desktopReady;
 }

@@ -15,6 +15,10 @@ mod repositories;
 mod search;
 mod store;
 
+/// Cuánto se espera a que el frontend muestre la ventana antes de mostrarla
+/// desde aquí. Un arranque normal tarda bastante menos.
+const SHOW_FALLBACK: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Aviso de que una segunda instancia quiso abrir un archivo en ésta.
 const OPEN_FILE_EVENT: &str = "unfold://open-file";
 
@@ -141,15 +145,28 @@ pub fn run() {
             repositories::github_push_pending,
         ])
         .setup(|app| {
-            // La ventana se crea oculta y se muestra ya pintada: asi no se ve
-            // el destello blanco del WebView al arrancar.
+            // La ventana se crea oculta y la muestra el frontend cuando ya ha
+            // pintado la sesión restaurada (ver `src/main.ts`). Mostrarla aquí
+            // era demasiado pronto: el WebView aún no había cargado nada y se
+            // veía primero el fondo blanco, luego el armazón vacío y por
+            // último el documento de golpe.
             if let Some(window) = app.get_webview_window("main") {
                 // Antes de mostrarla: recolocarla ya visible se vería como un
                 // salto. Si no hay nada guardado —primer arranque— no hace
                 // nada y manda lo que diga la configuración.
                 let _ = window.restore_state(WINDOW_STATE);
                 apply_rounded_corners(&window);
-                window.show()?;
+
+                // Red de seguridad: si el frontend no llega a mostrarla
+                // —un error al cargar el JavaScript—, que la ventana aparezca
+                // igual en vez de dejar un proceso vivo e invisible.
+                std::thread::spawn(move || {
+                    std::thread::sleep(SHOW_FALLBACK);
+                    if !window.is_visible().unwrap_or(true) {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                });
             }
             Ok(())
         })

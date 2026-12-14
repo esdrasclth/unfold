@@ -22,6 +22,7 @@
     "core:window:allow-close",
     "core:window:allow-is-maximized",
     "core:window:allow-set-focus",
+    "core:window:allow-show",
     "opener:allow-open-url",
     "opener:allow-default-urls",
     "core:window:allow-destroy",
