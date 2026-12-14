@@ -338,4 +338,89 @@ const TABLA = "| a | b |\n| - | - |\n| 1 | 2 |";
   assert.equal(cellDisplayText(texto(st, cabecera[0])), "a | b");
 }
 
+
+// ── Continuación perezosa: líneas de la tabla en cita sin su `>` ────────────
+{
+  const doc = "> | a | b |\n| - | - |\n| 1 | 2 |\n\nFin\n";
+  const [tabla, ...resto] = tablas(doc, doc.length);
+  assert.equal(resto.length, 0);
+  assert.equal(tabla.from, 0);
+  assert.equal(tabla.to, doc.indexOf("\n\nFin"));
+  assert.equal(tabla.source, TABLA, "sin `> ` en la primera y nada que quitar en las demás");
+  assert.deepEqual(tabla.context, { quoted: true, lists: 0 });
+
+  const st = estado(doc, doc.indexOf("a |"));
+  const model = tableAt(st, st.selection.main.head);
+  assert.deepEqual(
+    model.rows.map((r) => r.cells.map((c) => texto(st, c))),
+    [["a", "b"], ["-", "-"], ["1", "2"]],
+  );
+  let s = ejecutar(nextCell, ejecutar(nextCell, st));
+  assert.equal(seleccion(s), "1", "Tab cruza a la línea perezosa");
+  // La fila nueva copia el prefijo de la última línea, que aquí no lleva `>`.
+  assert.equal(model.prefix, "");
+  s = ejecutar(nextRow, estado(doc, doc.indexOf("2 |")));
+  assert.equal(s.doc.toString(), "> | a | b |\n| - | - |\n| 1 | 2 |\n|  |  |\n\nFin\n");
+
+  // Mezcla: sólo la última línea es perezosa.
+  const mezcla = "> | a | b |\n> | - | - |\n| 1 | 2 |\n";
+  const [otra] = tablas(mezcla, mezcla.length);
+  assert.equal(otra.source, TABLA);
+}
+
+// ── Sangría con tabulador ────────────────────────────────────────────────────
+{
+  const casos = [
+    ["- ítem\n\n\t| a | b |\n\t| - | - |\n\t| 1 | 2 |\n\nFin\n", "\t", { quoted: false, lists: 1 }],
+    ["-\t| a | b |\n\t| - | - |\n\t| 1 | 2 |\n\nFin\n", "\t", { quoted: false, lists: 1 }],
+    ["1.\t| a | b |\n\t| - | - |\n\t| 1 | 2 |\n\nFin\n", "\t", { quoted: false, lists: 1 }],
+    [">\t| a | b |\n>\t| - | - |\n>\t| 1 | 2 |\n\nFin\n", ">\t", { quoted: true, lists: 0 }],
+  ];
+  for (const [doc, prefijo, contexto] of casos) {
+    const [tabla, ...resto] = tablas(doc, doc.length);
+    assert.equal(resto.length, 0, JSON.stringify(doc));
+    assert.equal(tabla.source, TABLA, `sin el tabulador: ${JSON.stringify(doc)}`);
+    assert.deepEqual(tabla.context, contexto);
+
+    const st = estado(doc, doc.indexOf("a |"));
+    const model = tableAt(st, st.selection.main.head);
+    assert.equal(model.prefix, prefijo);
+    assert.deepEqual(model.rows.map((r) => r.cells.map((c) => texto(st, c))), [["a", "b"], ["-", "-"], ["1", "2"]]);
+    const s = ejecutar(nextRow, estado(doc, doc.indexOf("2 |")));
+    assert.ok(s.doc.toString().includes(`| 1 | 2 |\n${prefijo}|  |  |\n`), `fila nueva con ${JSON.stringify(prefijo)}`);
+  }
+}
+
+// ── Barras escapadas y celdas vacías en tablas anidadas ─────────────────────
+{
+  const cita = "> | a \\| b | c |\n> | - | - |\n> |  | 2 |\n\nFin\n";
+  const [tabla] = tablas(cita, cita.length);
+  assert.equal(tabla.source, "| a \\| b | c |\n| - | - |\n|  | 2 |");
+
+  const st = estado(cita, cita.indexOf("c |"));
+  const model = tableAt(st, st.selection.main.head);
+  assert.deepEqual(model.rows[0].cells.map((c) => texto(st, c)), ["a \\| b", "c"], "la barra escapada no parte la celda");
+  assert.equal(cellDisplayText(texto(st, model.rows[0].cells[0])), "a | b");
+  const vacia = model.rows[2].cells[0];
+  assert.equal(vacia.from, vacia.to);
+  assert.equal(st.doc.sliceString(st.doc.lineAt(vacia.from).from, vacia.from), "> | ", "tras el `> |` y su primer espacio");
+
+  // Tab desde «c» cae en la celda vacía, no en el `>` ni en la anterior.
+  let s = ejecutar(nextCell, st);
+  assert.equal(s.selection.main.head, vacia.from);
+  s = ejecutar(nextCell, s);
+  assert.equal(seleccion(s), "2");
+
+  const lista = "- ítem\n\n  | x \\| y |  |\n  | - | - |\n  | 1 | 2 |\n";
+  const sl = estado(lista, lista.indexOf("x"));
+  const cabecera = tableAt(sl, sl.selection.main.head).rows[0].cells;
+  assert.equal(cabecera.length, 2);
+  assert.equal(texto(sl, cabecera[0]), "x \\| y");
+  assert.equal(cabecera[1].from, cabecera[1].to, "la celda vacía de la lista es un punto");
+  s = ejecutar(nextCell, sl);
+  assert.equal(s.selection.main.head, cabecera[1].from, "Tab llega a la celda vacía");
+  s = ejecutar(nextCell, s);
+  assert.equal(seleccion(s), "1");
+}
+
 console.log("tablas: ok");
