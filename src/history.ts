@@ -54,18 +54,21 @@ function guardar(en: Store = store): void {
     });
 }
 
-export function recordVersion(documentKey: string, content: string, en: Store = store): void {
-  if (!documentKey || !content.trim() || !cargado) return;
+/**
+ * Graba una versión y devuelve su identificador, o null si no grabó nada
+ * (vacía, igual a la última o historial sin cargar). Quien graba se queda con
+ * el identificador para saber después qué versiones son suyas.
+ */
+export function recordVersion(documentKey: string, content: string, en: Store = store): string | null {
+  if (!documentKey || !content.trim() || !cargado) return null;
   const lista = registro[documentKey] ?? [];
-  if (lista[0]?.content === content) return;
+  if (lista[0]?.content === content) return null;
 
-  lista.unshift({
-    id: crypto.randomUUID?.() ?? `${Date.now()}`,
-    savedAt: Date.now(),
-    content,
-  });
+  const id = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+  lista.unshift({ id, savedAt: Date.now(), content });
   registro[documentKey] = lista.slice(0, MAX);
   guardar(en);
+  return id;
 }
 
 export function versionsFor(documentKey: string): LocalVersion[] {
@@ -84,21 +87,37 @@ export function clearHistory(documentKey: string, en: Store = store): void {
  * línea: al cambiarla, su historial se quedaba abandonado bajo el título viejo
  * y el nuevo empezaba vacío. Llegaron a juntarse decenas de claves huérfanas.
  *
- * Si la clave nueva ya tiene versiones son de OTRO documento (dos sin título
- * pueden llamarse igual) y no se mezclan ni se pisan: las del viejo se quedan
- * donde estaban. Mezclar obligaría a recortar a treinta y a tirar versiones de
- * uno de los dos; dejarlas quietas no pierde nada.
+ * Con `ids` sólo se mueven esas versiones: bajo un título pueden convivir las
+ * de dos documentos que se llamaron igual, y cada uno se lleva sólo lo suyo.
  *
- * Devuelve si se movieron.
+ * Si la clave nueva ya tiene versiones son de OTRO documento y no se mezclan
+ * ni se pisan: no se mueve nada. Mezclar obligaría a recortar a treinta y a
+ * tirar versiones de uno de los dos; dejarlas quietas no pierde nada.
+ *
+ * Devuelve si se movió algo.
  */
-export function renameHistory(viejo: string, nuevo: string, en: Store = store): boolean {
+export function moveVersions(
+  viejo: string,
+  nuevo: string,
+  ids: ReadonlySet<string> | null = null,
+  en: Store = store,
+): boolean {
   if (!cargado || !viejo || !nuevo || viejo === nuevo) return false;
-  const lista = registro[viejo];
-  if (!lista?.length || registro[nuevo]?.length) return false;
-  registro[nuevo] = lista;
-  delete registro[viejo];
+  if (registro[nuevo]?.length) return false;
+  const lista = registro[viejo] ?? [];
+  const mudan = ids ? lista.filter((version) => ids.has(version.id)) : lista;
+  if (mudan.length === 0) return false;
+  const quedan = lista.filter((version) => !mudan.includes(version));
+  registro[nuevo] = mudan;
+  if (quedan.length) registro[viejo] = quedan;
+  else delete registro[viejo];
   guardar(en);
   return true;
+}
+
+/** Todas las versiones de una clave a otra libre. */
+export function renameHistory(viejo: string, nuevo: string, en: Store = store): boolean {
+  return moveVersions(viejo, nuevo, null, en);
 }
 
 /**
@@ -114,8 +133,15 @@ export async function flushHistory(): Promise<void> {
   } while (esperada !== escrituraPendiente);
 }
 
+const SIN_TITULO = "untitled:";
+
 export function historyKey(path: string | null, name: string): string {
-  return path ?? `untitled:${name}`;
+  return path ?? `${SIN_TITULO}${name}`;
+}
+
+/** Clave de un documento sin archivo, que depende de su título. */
+export function isUntitledKey(key: string): boolean {
+  return key.startsWith(SIN_TITULO);
 }
 
 /** Sólo para las pruebas: deja el módulo como recién arrancado. */

@@ -17,7 +17,7 @@ import {
 } from "../files.ts";
 import { rememberRecent } from "../recent.ts";
 import { clearSession, loadSession, saveSession } from "../session.ts";
-import { Tabs, type Tab } from "../tabs.ts";
+import { Tabs, titleFromDoc } from "../tabs.ts";
 import { saveSnapshot } from "../saveSnapshot.ts";
 import { confirmDialog } from "../ui/confirmDialog.ts";
 import { dialogSnapshot, subscribeDialogs } from "../ui/dialogs.ts";
@@ -45,7 +45,8 @@ import { openCommandPalette } from "../ui/commandPalette.ts";
 import { paletteCommands, type PaletteActions } from "../ui/paletteCommands.ts";
 import { aplicarTemaGuardado, mountViewModes } from "../ui/viewModes.ts";
 import { openDocumentSearch } from "../ui/searchDocuments.ts";
-import { flushHistory, historyKey, loadHistory, recordVersion, renameHistory } from "../history.ts";
+import { flushHistory, historyKey, loadHistory } from "../history.ts";
+import { HistoryKeys } from "../historyKeys.ts";
 import { VersionScheduler } from "../historyScheduler.ts";
 import { migrarDesdeLocalStorage } from "../store.ts";
 import { openHistoryDialog } from "../ui/historyDialog.ts";
@@ -109,14 +110,8 @@ let conflictContent: string | null = null;
 const tabConflicts = new Map<number, string>();
 /** Una versión del historial por pausa de treinta segundos, no por pulsación. */
 const versiones = new VersionScheduler(grabarVersion);
-/**
- * Clave del historial bajo la que están ya las versiones de cada pestaña.
- *
- * Hace falta recordarla porque la de un documento sin archivo sale de su
- * título, y el título cambia al escribir: sin la vieja no habría forma de
- * llevar sus versiones a la nueva.
- */
-const clavesHistorial = new WeakMap<Tab, string>();
+/** Qué versiones grabó cada pestaña, para mudar sólo esas al cambiar de clave. */
+const clavesHistorial = new HistoryKeys();
 
 // --- Construcción de la interfaz ---------------------------------------------
 
@@ -188,21 +183,6 @@ const unsubscribeDialogs = subscribeDialogs((dialogs) => pintarShell({ dialogs }
 // Ya pintado el armazón, sus huecos existen: las referencias las puso Preact al
 // montarlos, así que nadie los busca por identificador.
 const el = hosts as { [K in keyof AppHosts]: HTMLElement };
-
-/**
- * Nombre de una pestaña sin archivo, sacado de su primera línea con contenido.
- * Con varios documentos nuevos abiertos, «Sin título» repetido no distingue
- * ninguno; su propio título sí.
- */
-function titleFromDoc(doc: string): string {
-  const first = doc.split("\n").find((line) => line.trim().length > 0) ?? "";
-  const clean = first
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/^[-*+]\s+/, "")
-    .replace(/[*_`~[\]]/g, "")
-    .trim();
-  return clean ? clean.slice(0, 32) : "Sin título";
-}
 
 /**
  * Estado visible del documento y de la barra de estado.
@@ -281,50 +261,31 @@ function scheduleBackup(): void {
 
 // --- Historial local ----------------------------------------------------------
 
-/** La clave que la pestaña tenía la primera vez que se miró. */
-function claveHistorial(tab: Tab): string {
-  let clave = clavesHistorial.get(tab);
-  if (clave === undefined) {
-    clave = historyKey(tab.path, tab.name);
-    clavesHistorial.set(tab, clave);
-  }
-  return clave;
-}
-
 /**
- * Pone al día la clave de la pestaña y devuelve la actual.
+ * Graba la versión de esa pestaña, esté o no en pantalla.
  *
- * Sólo se mudan las versiones de un documento sin archivo —cambió de título o
- * se guardó por primera vez—. Un «Guardar como» de un archivo deja las suyas
- * con el original, que sigue existiendo y es a quien pertenecen.
- *
- * Se hace al grabar y no en cada pulsación: mover la entrada escribe el
- * historial a disco, y teclear la primera línea cambia el título a cada letra.
+ * La mudanza de clave (título nuevo, primer guardado) se hace aquí y no en
+ * cada pulsación: mover versiones escribe el historial a disco, y teclear la
+ * primera línea cambia el título a cada letra.
  */
-function reconciliarClaveHistorial(tab: Tab): string {
-  const vieja = claveHistorial(tab);
-  const nueva = historyKey(tab.path, tab.name);
-  if (vieja !== nueva) {
-    if (vieja.startsWith("untitled:")) renameHistory(vieja, nueva);
-    clavesHistorial.set(tab, nueva);
-  }
-  return nueva;
-}
-
-/** Graba la versión de esa pestaña, esté o no en pantalla. */
 function grabarVersion(tabId: number): void {
   const tab = tabs.list().find((item) => item.id === tabId);
   if (!tab) return;
-  const clave = reconciliarClaveHistorial(tab);
-  recordVersion(clave, (tabs.active() === tab ? view.state : tab.state).doc.toString());
+  clavesHistorial.record(tab, (tabs.active() === tab ? view.state : tab.state).doc.toString());
 }
 
 /**
  * Guardar pedido por el usuario: además de escribir el archivo, cierra una
  * versión. Después del guardado, para que en el primero ya vaya a la clave
  * de la ruta. El autoguardado llama a `persist` directamente y no graba.
+ *
+ * Con «Guardar como» de un archivo que ya tenía ruta es al revés: lo pendiente
+ * se escribió sobre el original y se graba antes, bajo su ruta; la nueva
+ * empieza su propio historial.
  */
 async function guardarAMano(saveAs: boolean): Promise<boolean> {
+  const tab = tabs.active();
+  if (saveAs && tab.path) versiones.flush(tab.id);
   const guardado = await persist(saveAs);
   versiones.flush();
   return guardado;
@@ -336,7 +297,9 @@ const watcher = new FileWatcher({
   currentContent: () => view.state.doc.toString(),
   isDirty: () => session.dirty,
   onReload: (content) => {
-    // Sin cambios locales que perder, adoptamos el disco sin preguntar.
+    // Sin cambios locales que perder, adoptamos el disco sin preguntar. Lo que
+    // había queda antes como versión, por si la otra aplicación lo estropeó.
+    versiones.flush(tabs.active().id);
     editorController.replaceDocument(content);
     session.dirty = false;
     renderHeader();
@@ -356,6 +319,9 @@ const watcher = new FileWatcher({
 function resolveConflict(keepMine: boolean): void {
   tabConflicts.delete(tabs.active().id);
   if (!keepMine && conflictContent !== null) {
+    // Lo mío se descarta: como al «Descartar» una pestaña, queda en el
+    // historial antes de reemplazarlo.
+    versiones.flush(tabs.active().id);
     editorController.replaceDocument(conflictContent);
     session.dirty = false;
     renderStats(conflictContent);
@@ -395,8 +361,6 @@ async function persistActive(prompt: boolean): Promise<boolean> {
   window.clearTimeout(autosaveTimer);
   const tab = tabs.active();
   const content = view.state.doc.toString();
-  // Antes de que el guardado le ponga ruta y nombre: es la clave vieja.
-  claveHistorial(tab);
   try {
     watcher.noteSelfWrite(content);
     const saved = await saveSnapshot(tab, content,
@@ -405,7 +369,7 @@ async function persistActive(prompt: boolean): Promise<boolean> {
     if (!saved) return false;
     // El primer guardado de un documento sin título lleva sus versiones a la
     // ruta; si no, al reabrirlo desde el archivo no aparecería ninguna.
-    reconciliarClaveHistorial(tab);
+    clavesHistorial.reconcile(tab);
     tabConflicts.delete(tab.id);
     if (tabs.active() === tab) {
       conflictContent = null;
@@ -554,7 +518,7 @@ async function closeTab(id: number): Promise<void> {
   versiones.flush(id);
   // La última pestaña no se cierra, se vacía y sigue siendo el mismo objeto:
   // sin olvidar su clave, el próximo documento heredaría la del anterior.
-  clavesHistorial.delete(target);
+  clavesHistorial.forget(target);
   tabs.close(view, id);
   tabConflicts.delete(id);
   if (id === welcomeTabId) welcomeTabId = null;
@@ -776,8 +740,6 @@ const editorOptions: EditorControllerOptions = {
     // La guía inicial deja de ser efímera en cuanto el usuario la edita.
     if (welcomeTabId !== null && tabs.active().id === welcomeTabId) welcomeTabId = null;
     session.dirty = true;
-    // Se fija la clave antes de recalcular el título, que puede cambiarla.
-    claveHistorial(tabs.active());
     if (!session.path) session.name = titleFromDoc(doc);
     renderHeader();
     renderStats(doc);
@@ -975,7 +937,7 @@ const accionesPaleta: PaletteActions = {
     // Lo último escrito tiene que estar en la lista aunque no haya pasado la
     // pausa: es lo primero que se busca al abrirla.
     versiones.flush();
-    openHistoryDialog(reconciliarClaveHistorial(tabs.active()), view.state.doc.toString(), (content) =>
+    openHistoryDialog(clavesHistorial.reconcile(tabs.active()), view.state.doc.toString(), (content) =>
       editorController.replaceDocument(content),
     );
   },
