@@ -74,21 +74,32 @@ function cellsOfLine(text: string, offset: number): TableCell[] {
     // Sin barra final, el texto tras la última barra sigue siendo una celda.
     if (i + 1 >= bounds.length && trimmed.slice(start).trim() === "") break;
 
-    const slice = text.slice(start, end);
-    const lead = slice.length - slice.trimStart().length;
-    const trail = slice.length - slice.trimEnd().length;
-    cells.push({ from: offset + start + lead, to: offset + end - trail });
+    cells.push(cellOf(text, start, end, offset));
   }
 
   // Con barra inicial, lo anterior a ella es relleno, no una celda.
   if (!startsWithPipe && bounds[0] > 0) {
-    const slice = text.slice(0, bounds[0]);
-    const lead = slice.length - slice.trimStart().length;
-    const trail = slice.length - slice.trimEnd().length;
-    cells.unshift({ from: offset + lead, to: offset + bounds[0] - trail });
+    cells.unshift(cellOf(text, 0, bounds[0], offset));
   }
 
   return cells;
+}
+
+/**
+ * La celda entre `start` y `end` de la línea, sin el relleno. Una celda en
+ * blanco no tiene contenido que acotar: quitarle el relleno por los dos lados
+ * daba un rango al revés (`from > to`) y Tab no la encontraba. Se queda en un
+ * punto tras el primer espacio, donde Enter deja el cursor en una fila nueva.
+ */
+function cellOf(text: string, start: number, end: number, offset: number): TableCell {
+  const slice = text.slice(start, end);
+  if (slice.trim() === "") {
+    const at = offset + start + Math.min(1, slice.length);
+    return { from: at, to: at };
+  }
+  const lead = slice.length - slice.trimStart().length;
+  const trail = slice.length - slice.trimEnd().length;
+  return { from: offset + start + lead, to: offset + end - trail };
 }
 
 /**

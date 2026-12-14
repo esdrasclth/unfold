@@ -284,4 +284,44 @@ const TABLA = "| a | b |\n| - | - |\n| 1 | 2 |";
   assert.deepEqual(delCampo(state), deCero(state));
 }
 
+
+// ── Celdas vacías: un rango válido, y Tab no se atasca en ellas ─────────────
+{
+  const doc = "| a | b |\n| - | - |\n| 1 | 2 |";
+  // Enter en la última fila crea `|  |  |` y deja el cursor en su primera celda.
+  let s = ejecutar(nextRow, estado(doc, doc.indexOf("2 |")));
+  assert.equal(s.doc.toString(), `${doc}\n|  |  |`);
+  const fila = doc.length + 1;
+  assert.equal(s.selection.main.head, fila + 2);
+
+  const model = tableAt(s, s.selection.main.head);
+  const vacias = model.rows[3].cells;
+  assert.equal(vacias.length, 2);
+  for (const cell of vacias) {
+    assert.ok(cell.from <= cell.to, `rango ${cell.from}-${cell.to} invertido`);
+    assert.equal(cell.from, cell.to, "una celda vacía es un punto");
+  }
+  // Tras el primer espacio de cada celda, igual que el cursor de la fila nueva.
+  assert.deepEqual(vacias.map((c) => c.from - fila), [2, 5]);
+
+  // Tab pasa a la segunda celda vacía, Shift+Tab vuelve, y otro Tab añade fila.
+  s = ejecutar(nextCell, s);
+  assert.equal(s.selection.main.head, fila + 5, "Tab avanza a la segunda celda vacía");
+  const segunda = s;
+  s = ejecutar(previousCell, s);
+  assert.equal(s.selection.main.head, fila + 2, "Shift+Tab vuelve a la primera");
+  s = ejecutar(previousCell, s);
+  assert.equal(seleccion(s), "2", "y de ahí a la última celda con texto");
+  s = ejecutar(nextCell, segunda);
+  assert.equal(s.doc.toString(), `${doc}\n|  |  |\n|  |  |`);
+
+  // También con más relleno y en una tabla dentro de una cita.
+  const cita = "> | a | b |\n> | - | - |\n> |    | x |";
+  const st = estado(cita, cita.indexOf("x"));
+  const ultima = tableAt(st, st.selection.main.head).rows[2].cells;
+  assert.ok(ultima[0].from <= ultima[0].to);
+  assert.equal(st.doc.sliceString(ultima[0].from - 2, ultima[0].from), "| ", "tras el primer espacio");
+  assert.equal(seleccion(ejecutar(previousCell, st)), "");
+}
+
 console.log("tablas: ok");
