@@ -6,10 +6,11 @@
  * comandos reciben el estado y un `dispatch`. No hace falta montar un editor.
  */
 import assert from "node:assert/strict";
-import { EditorState } from "@codemirror/state";
+import { EditorSelection, EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { buildTables } from "../src/editor/livePreview.ts";
+import { buildTables, livePreview } from "../src/editor/livePreview.ts";
 import { nextCell, nextRow, previousCell, tableAt } from "../src/editor/tables.ts";
 
 function estado(doc, anchor = doc.length, head = anchor) {
@@ -226,6 +227,61 @@ const TABLA = "| a | b |\n| - | - |\n| 1 | 2 |";
   assert.ok(lista.every((t) => t.source === TABLA && t.block));
   // El cursor en una no oculta las otras.
   assert.equal(tablas(doc, doc.indexOf("> | 1")).length, 2);
+}
+
+
+// ── El campo reutiliza o parchea al mover el cursor, sin desviarse ──────────
+{
+  /** Los widgets de tabla que el campo aporta al editor, como texto comparable. */
+  const delCampo = (state) => {
+    const salida = [];
+    for (const fuente of state.facet(EditorView.decorations)) {
+      if (typeof fuente === "function") continue; // los del ViewPlugin necesitan vista
+      fuente.between(0, state.doc.length, (from, to, value) => {
+        if (value.spec.widget?.constructor.name === "TableWidget") salida.push(`${from}-${to}:${value.spec.widget.source}`);
+      });
+    }
+    return salida.sort();
+  };
+  const deCero = (state) => {
+    const salida = [];
+    buildTables(state).between(0, state.doc.length, (from, to, value) => salida.push(`${from}-${to}:${value.spec.widget.source}`));
+    return salida.sort();
+  };
+
+  const doc = `Uno\n\n${TABLA}\n\n> ${TABLA.replaceAll("\n", "\n> ")}\n\nDos\n\n- x\n\n  ${TABLA.replaceAll("\n", "\n  ")}\n\nTres\n`;
+  let state = EditorState.create({
+    doc,
+    selection: { anchor: 0 },
+    extensions: [markdown({ base: markdownLanguage, addKeymap: false }), livePreview(), EditorState.allowMultipleSelections.of(true)],
+  });
+  ensureSyntaxTree(state, doc.length, 5000);
+  // El árbol completo llega al estado con la primera transacción.
+  state = state.update({ selection: { anchor: 1 } }).state;
+  assert.equal(delCampo(state).length, 3);
+
+  const paradas = [
+    doc.indexOf("Dos"), // fuera: se reutiliza
+    doc.indexOf("| 1"), // entra en la primera
+    doc.indexOf("> | a"), // salta de la primera a la de la cita
+    doc.indexOf("Tres"), // sale
+    doc.indexOf("  | 1"), // entra en la de la lista
+    0,
+  ];
+  for (const pos of paradas) {
+    state = state.update({ selection: { anchor: pos } }).state;
+    assert.deepEqual(delCampo(state), deCero(state), `cursor en ${pos}`);
+  }
+
+  // Varias selecciones: dos tablas en crudo a la vez, y luego ninguna.
+  state = state.update({
+    selection: EditorSelection.create([EditorSelection.cursor(doc.indexOf("| 1")), EditorSelection.cursor(doc.indexOf("  | 1"))]),
+  }).state;
+  assert.equal(delCampo(state).length, 1);
+  assert.deepEqual(delCampo(state), deCero(state));
+  state = state.update({ selection: { anchor: doc.indexOf("Dos") } }).state;
+  assert.equal(delCampo(state).length, 3);
+  assert.deepEqual(delCampo(state), deCero(state));
 }
 
 console.log("tablas: ok");
