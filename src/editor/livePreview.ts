@@ -379,7 +379,7 @@ function selectionTouches(state: EditorState, from: number, to: number): boolean
  */
 function tableDecoration(source: TableSource): Range<Decoration> {
   return Decoration.replace({
-    widget: new TableWidget(source.lines, source.context),
+    widget: new TableWidget(source.lines, source.context, source.marker),
     block: true,
   }).range(source.from, source.to);
 }

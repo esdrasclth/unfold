@@ -1,5 +1,11 @@
 import { EditorView, WidgetType } from "@codemirror/view";
-import { cellDisplayText, parseTableLines, type TableContext, type TableLine } from "./tables.ts";
+import {
+  cellDisplayText,
+  parseTableLines,
+  type TableContext,
+  type TableLine,
+  type TableMarker,
+} from "./tables.ts";
 
 /** Viñeta redonda que sustituye al `-`, `*` o `+` de una lista. */
 export class BulletWidget extends WidgetType {
@@ -118,11 +124,18 @@ export class TableWidget extends WidgetType {
   /** Líneas ya sin el prefijo de cita o lista, con su posición en el documento. */
   readonly lines: readonly TableLine[];
   readonly context: TableContext;
+  /** Número o viñeta del ítem cuando la tabla empieza en su línea. */
+  readonly marker: TableMarker | null;
 
-  constructor(lines: readonly TableLine[], context: TableContext = { quoted: false, lists: 0 }) {
+  constructor(
+    lines: readonly TableLine[],
+    context: TableContext = { quoted: false, lists: 0 },
+    marker: TableMarker | null = null,
+  ) {
     super();
     this.lines = lines;
     this.context = context;
+    this.marker = marker;
   }
 
   /** El texto que se dibuja: lo que queda de la tabla al quitar los prefijos. */
@@ -139,7 +152,8 @@ export class TableWidget extends WidgetType {
       other.lines.length === this.lines.length &&
       other.lines.every((line, i) => line.from === this.lines[i].from && line.text === this.lines[i].text) &&
       other.context.quoted === this.context.quoted &&
-      other.context.lists === this.context.lists
+      other.context.lists === this.context.lists &&
+      other.marker?.text === this.marker?.text
     );
   }
 
@@ -204,7 +218,29 @@ export class TableWidget extends WidgetType {
     const tbody = document.createElement("tbody");
     for (const row of body.slice(1)) tbody.appendChild(build(row, "td"));
     table.appendChild(tbody);
-    wrap.appendChild(table);
+
+    // La tabla que empieza en la línea de un ítem se come su marcador al
+    // cubrir la línea: se dibuja aquí, a la izquierda de la primera fila, en
+    // la sangría del ítem, como en cualquier otra línea de la lista. La tabla
+    // va entonces en su propio contenedor con desplazamiento, porque el de
+    // fuera recortaría el marcador que asoma por la izquierda.
+    if (this.marker) {
+      wrap.classList.add("has-marker");
+      const mark = document.createElement("span");
+      mark.className = "cm-md-table-marker";
+      mark.setAttribute("aria-hidden", "true");
+      if (this.marker.ordered) {
+        mark.textContent = this.marker.text;
+      } else {
+        mark.appendChild(new BulletWidget().toDOM());
+      }
+      const scroll = document.createElement("div");
+      scroll.className = "cm-md-table-scroll";
+      scroll.appendChild(table);
+      wrap.append(mark, scroll);
+    } else {
+      wrap.appendChild(table);
+    }
 
     wrap.addEventListener("mousedown", (event) => {
       event.preventDefault();

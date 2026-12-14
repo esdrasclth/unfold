@@ -49,6 +49,32 @@ export interface TableSource {
   lines: TableLine[];
   context: TableContext;
   prefix: string;
+  /**
+   * El marcador del ítem cuando la tabla empieza en su misma línea
+   * (`1. | a |`, `- | a |`). Queda bajo el widget, que lo dibuja por su
+   * cuenta para que el ítem no pierda su número o su viñeta.
+   */
+  marker: TableMarker | null;
+}
+
+/** Marcador de lista tal como está en el archivo. */
+export interface TableMarker {
+  text: string;
+  ordered: boolean;
+}
+
+/**
+ * El marcador del ítem que contiene la tabla, si está en su primera línea. Se
+ * toma del `ListMark` del árbol, no del texto: sólo el del padre directo,
+ * que es el ítem al que pertenece la tabla.
+ */
+function itemMarker(state: EditorState, table: SyntaxNode, lineFrom: number): TableMarker | null {
+  const item = table.parent;
+  if (item?.name !== "ListItem") return null;
+  const mark = item.getChild("ListMark");
+  if (!mark || mark.from < lineFrom || mark.to > table.from) return null;
+  const text = state.doc.sliceString(mark.from, mark.to);
+  return { text, ordered: /\d/.test(text) };
 }
 
 const DELIMITER_ROW = /^[\s|:-]+$/;
@@ -193,8 +219,13 @@ export function readTable(state: EditorState, cursor: TreeCursor, context: Table
       lines: splitTableSource(doc.sliceString(first.from, last.to), first.from),
       context,
       prefix: "",
+      marker: null,
     };
   }
+
+  // Sólo una tabla en una lista puede llevar marcador; pedir el nodo cuesta un
+  // objeto, pero únicamente para estas.
+  const marker = context.lists > 0 ? itemMarker(state, cursor.node, first.from) : null;
 
   // Los hijos vienen en orden, así que las líneas se recorren a la vez que
   // ellos: el primer hijo de cada línea marca dónde empieza su fila.
@@ -229,7 +260,7 @@ export function readTable(state: EditorState, cursor: TreeCursor, context: Table
   // La fila nueva copia el prefijo de la última línea, que siempre es de
   // continuación: el marcador de lista de la primera no se repite.
   const prefix = last.number === first.number ? "" : doc.sliceString(last.from, start);
-  return { from: first.from, to: last.to, lines, context, prefix };
+  return { from: first.from, to: last.to, lines, context, prefix, marker };
 }
 
 /** Nodo `Table` que contiene la posición dada, si lo hay. */

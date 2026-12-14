@@ -484,3 +484,33 @@ body.following-links .cm-md-footnote-ref {
   margin-left: 0;
   padding-left: calc(4px + 1.15em + var(--md-table-lists, 1) * 1.15em);
 }
+
+/*
+ * Tabla en la misma línea que el marcador del ítem (`1. | a |`, `- | a |`).
+ * El marcador cae en la sangría, justo a la izquierda de la tabla, y se alinea
+ * con la primera fila por la línea base, como el de cualquier línea de lista.
+ * Se pega a la derecha de su hueco para que un número largo (`10.`) crezca
+ * hacia la izquierda, como hace el texto de la lista, y no pise la tabla.
+ */
+.cm-md-table.has-marker {
+  display: flex;
+  align-items: baseline;
+  overflow: visible;
+}
+
+.cm-md-table-marker {
+  display: flex;
+  justify-content: flex-end;
+  flex: none;
+  box-sizing: border-box;
+  width: 1.15em;
+  margin-left: -1.15em;
+  padding-right: 0.35em;
+  white-space: nowrap;
+}
+
+.cm-md-table-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+}
