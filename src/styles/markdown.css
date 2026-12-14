@@ -464,25 +464,36 @@ body.following-links .cm-md-link {
 
 /*
  * Tabla en la misma línea que el marcador del ítem (`1. | a |`, `- | a |`).
- * El marcador cae en la sangría, justo a la izquierda de la tabla, y se alinea
- * con la primera fila por la línea base, como el de cualquier línea de lista.
- * Se pega a la derecha de su hueco para que un número largo (`10.`) crezca
- * hacia la izquierda, como hace el texto de la lista, y no pise la tabla.
+ *
+ * En horizontal, el marcador sale del mismo sitio que en una línea de lista:
+ * `.cm-md-list` lo deja a 4px del borde (el relleno de `.cm-line` menos su
+ * `text-indent` negativo), con el glifo pegado a la izquierda. La tabla está
+ * a `4px + 1.15em` por nivel; el hueco del marcador mide 1.15em y retrocede
+ * otro tanto, así que empieza en 4px y el glifo va a su izquierda, no a su
+ * derecha. Un número largo (`10.`) crece hacia la tabla, como en la lista.
+ *
+ * En vertical se centra con el texto de la primera fila: la celda de cabecera
+ * usa 0.94em (la tabla) × 0.92em (`th`) de letra, 0.5em de relleno arriba y
+ * 1.55 de interlineado; el marcador ocupa exactamente esa franja y se centra
+ * en ella. La viñeta dibuja su punto en el centro de su caja, así que con
+ * interlineado 1 queda en el centro de la franja.
  */
 .cm-md-table.has-marker {
   display: flex;
-  align-items: baseline;
+  align-items: flex-start;
   overflow: visible;
 }
 
 .cm-md-table-marker {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: flex-start;
   flex: none;
-  box-sizing: border-box;
   width: 1.15em;
   margin-left: -1.15em;
-  padding-right: 0.35em;
+  margin-top: calc(0.94em * 0.92 * 0.5);
+  height: calc(0.94em * 0.92 * 1.55);
+  line-height: 1;
   white-space: nowrap;
 }
 
