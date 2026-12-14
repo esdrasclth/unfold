@@ -15,10 +15,12 @@ import {
   type ViewUpdate,
 } from "@codemirror/view";
 import { footnotes } from "./footnotes.ts";
+import type { SyntaxNode } from "@lezer/common";
 import { frontmatterRange } from "./frontmatter.ts";
 import { inlineMath } from "./inlineMath.ts";
 import { MathWidget, mathBlocks } from "./math.ts";
 import { MermaidWidget } from "./mermaid.ts";
+import { tableSource } from "./tables.ts";
 import { BulletWidget, ImageWidget, RuleWidget, TableWidget, TaskWidget } from "./widgets.ts";
 
 /**
@@ -342,35 +344,44 @@ export function buildDecorations(
  * `StateField`, nunca desde un `ViewPlugin`, porque necesita conocerlas antes
  * de calcular la disposición vertical.
  *
- * Para que siga siendo barato recorremos únicamente los bloques de primer
- * nivel del árbol en vez de todo el documento.
+ * Para que siga siendo barato no recorremos todo el documento: sólo los
+ * bloques de primer nivel y, dentro de ellos, los contenedores donde una tabla
+ * puede vivir (citas y listas). Párrafos, código y demás no se abren.
  */
-function buildTables(state: EditorState): DecorationSet {
+const TABLE_CONTAINERS = new Set(["Blockquote", "BulletList", "OrderedList", "ListItem"]);
+
+export function buildTables(state: EditorState): DecorationSet {
   const decorations: Range<Decoration>[] = [];
   const tree = syntaxTree(state);
 
-  for (let node = tree.topNode.firstChild; node; node = node.nextSibling) {
-    if (node.name !== "Table") continue;
-
-    // Con el cursor dentro mostramos los pipes tal cual, para poder editarlos.
-    let editing = false;
-    for (const range of state.selection.ranges) {
-      if (range.from <= node.to && range.to >= node.from) {
-        editing = true;
-        break;
+  const visit = (parent: SyntaxNode): void => {
+    for (let node = parent.firstChild; node; node = node.nextSibling) {
+      if (TABLE_CONTAINERS.has(node.name)) {
+        visit(node);
+        continue;
       }
-    }
-    if (editing) continue;
+      if (node.name !== "Table") continue;
 
-    const first = state.doc.lineAt(node.from);
-    const last = state.doc.lineAt(node.to);
-    decorations.push(
-      Decoration.replace({
-        widget: new TableWidget(state.doc.sliceString(first.from, last.to), first.from),
-        block: true,
-      }).range(first.from, last.to),
-    );
-  }
+      // Con el cursor dentro mostramos los pipes tal cual, para poder editarlos.
+      // Se mira toda la extensión de las líneas, prefijo incluido: el `> ` o el
+      // marcador de lista también quedan bajo el widget.
+      const source = tableSource(state, node);
+      if (state.selection.ranges.some((range) => range.from <= source.to && range.to >= source.from)) {
+        continue;
+      }
+
+      // El reemplazo cubre las líneas enteras: así el prefijo (y las
+      // decoraciones de cita o lista de esas líneas) desaparece con ellas, y
+      // el widget dibuja el contexto por su cuenta.
+      decorations.push(
+        Decoration.replace({
+          widget: new TableWidget(source.lines, source.context),
+          block: true,
+        }).range(source.from, source.to),
+      );
+    }
+  };
+  visit(tree.topNode);
 
   return Decoration.set(decorations, true);
 }
