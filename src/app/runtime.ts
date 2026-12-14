@@ -17,7 +17,7 @@ import {
 } from "../files.ts";
 import { rememberRecent } from "../recent.ts";
 import { clearSession, loadSession, saveSession } from "../session.ts";
-import { Tabs } from "../tabs.ts";
+import { Tabs, titleFromDoc } from "../tabs.ts";
 import { saveSnapshot } from "../saveSnapshot.ts";
 import { confirmDialog } from "../ui/confirmDialog.ts";
 import { dialogSnapshot, subscribeDialogs } from "../ui/dialogs.ts";
@@ -183,21 +183,6 @@ const unsubscribeDialogs = subscribeDialogs((dialogs) => pintarShell({ dialogs }
 // Ya pintado el armazón, sus huecos existen: las referencias las puso Preact al
 // montarlos, así que nadie los busca por identificador.
 const el = hosts as { [K in keyof AppHosts]: HTMLElement };
-
-/**
- * Nombre de una pestaña sin archivo, sacado de su primera línea con contenido.
- * Con varios documentos nuevos abiertos, «Sin título» repetido no distingue
- * ninguno; su propio título sí.
- */
-function titleFromDoc(doc: string): string {
-  const first = doc.split("\n").find((line) => line.trim().length > 0) ?? "";
-  const clean = first
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/^[-*+]\s+/, "")
-    .replace(/[*_`~[\]]/g, "")
-    .trim();
-  return clean ? clean.slice(0, 32) : "Sin título";
-}
 
 /**
  * Estado visible del documento y de la barra de estado.

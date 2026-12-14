@@ -246,3 +246,18 @@ export class Tabs {
     return true;
   }
 }
+
+/**
+ * Nombre de una pestaña sin archivo, sacado de su primera línea con contenido.
+ * Con varios documentos nuevos abiertos, «Sin título» repetido no distingue
+ * ninguno; su propio título sí.
+ */
+export function titleFromDoc(doc: string): string {
+  const first = doc.split("\n").find((line) => line.trim().length > 0) ?? "";
+  const clean = first
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/[*_`~[\]]/g, "")
+    .trim();
+  return clean ? clean.slice(0, 32) : "Sin título";
+}

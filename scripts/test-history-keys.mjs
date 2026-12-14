@@ -202,4 +202,143 @@ const sinTitulo = () => ({ path: null, name: "Sin título" });
   ok(versionsFor("untitled:Algo").length === 0);
 }
 
+// ── Lo pendiente de una pestaña se graba bajo la clave de ESA pestaña ──────
+// Caso visto en la ventana: en una pestaña sin título se reemplazó el
+// documento entero (lo que hace `replaceDocument`) y enseguida Ctrl+N. La
+// versión de la anterior acabó bajo la clave de la nueva. Aquí se monta la
+// misma secuencia que el runtime —`Tabs` de verdad, con una vista falsa— en
+// el mismo orden: `onChange` recalcula el título y avisa al programador;
+// crear o cambiar de pestaña captura el estado y después graba lo pendiente.
+{
+  const { Tabs, titleFromDoc } = await import("../src/tabs.ts");
+
+  const estado = (doc) => ({
+    doc: { length: doc.length, toString: () => doc },
+    selection: { main: { anchor: 0, head: 0 } },
+  });
+
+  async function montar(inicial = null) {
+    const { claves } = await empezar(inicial);
+    const view = {
+      state: estado(""),
+      scrollDOM: { scrollTop: 0 },
+      setState(next) { this.state = next; },
+      requestMeasure() {},
+    };
+    const tabs = new Tabs(estado, () => {});
+    const primera = tabs.adopt(view.state, "Sin título");
+
+    // Reloj de mentira para poder dejar correr la pausa sin flush.
+    const timers = new Map();
+    let siguiente = 1;
+    const reloj = {
+      setTimeout: (accion) => { const id = siguiente++; timers.set(id, accion); return id; },
+      clearTimeout: (id) => timers.delete(id),
+    };
+    const pasaLaPausa = () => { for (const [id, accion] of timers) { timers.delete(id); accion(); } };
+
+    // Igual que `grabarVersion` del runtime.
+    const versiones = new VersionScheduler((tabId) => {
+      const tab = tabs.list().find((item) => item.id === tabId);
+      if (!tab) return;
+      claves.record(tab, (tabs.active() === tab ? view.state : tab.state).doc.toString());
+    }, reloj);
+
+    return {
+      tabs,
+      primera,
+      pasaLaPausa,
+      /** Un `view.dispatch` que cambia el documento entero, y su `onChange`. */
+      reemplazar(doc) {
+        view.state = estado(doc);
+        const tab = tabs.active();
+        tab.dirty = true;
+        if (!tab.path) tab.name = titleFromDoc(doc);
+        versiones.changed(tab.id);
+      },
+      /** `newDocument`: Ctrl+N. */
+      nueva() {
+        const tab = tabs.create(view);
+        versiones.flush(); // afterTabChange
+        return tab;
+      },
+      /** `switchTab`. */
+      cambiarA(tab) {
+        tabs.activate(view, tab.id);
+        versiones.flush(); // afterTabChange
+      },
+      versionesDe: (tab) => contenidos(claves.reconcile(tab)),
+    };
+  }
+
+  // El caso tal cual: reemplazo completo y Ctrl+N.
+  {
+    const app = await montar();
+    app.reemplazar("hola\nmundo");
+    const nueva = app.nueva();
+    igual(app.primera.name, "hola", "la anterior ya tenía su título nuevo");
+    igual(contenidos("untitled:hola"), ["hola\nmundo"], "su versión va bajo su propia clave");
+    igual(contenidos("untitled:Sin título"), [], "y no bajo la de la pestaña nueva");
+    igual(app.versionesDe(nueva), [], "el historial de la nueva empieza vacío");
+
+    app.reemplazar("otra cosa");
+    app.pasaLaPausa();
+    igual(app.versionesDe(nueva), ["otra cosa"], "la nueva sólo tiene lo suyo");
+    igual(app.versionesDe(app.primera), ["hola\nmundo"], "y la anterior sigue con lo suyo");
+  }
+
+  // La anterior ya tenía versiones bajo «Sin título»: se mudan con ella, y la
+  // nueva, que nace con ese mismo título, no hereda ninguna.
+  {
+    const app = await montar();
+    app.reemplazar("```\nbloque\n```");
+    app.pasaLaPausa();
+    igual(contenidos("untitled:Sin título"), ["```\nbloque\n```"]);
+    app.reemplazar("hola\nmundo");
+    const nueva = app.nueva();
+    igual(app.versionesDe(app.primera), ["hola\nmundo", "```\nbloque\n```"], "la anterior se lleva todo lo suyo");
+    igual(app.versionesDe(nueva), [], "la nueva no hereda nada");
+    app.reemplazar("Lista de compras");
+    app.pasaLaPausa();
+    igual(app.versionesDe(nueva), ["Lista de compras"]);
+    igual(app.versionesDe(app.primera), ["hola\nmundo", "```\nbloque\n```"]);
+  }
+
+  // Reemplazo y cambio a una pestaña que ya existía.
+  {
+    const app = await montar();
+    const otra = app.nueva();
+    app.cambiarA(app.primera);
+    app.reemplazar("hola\nmundo");
+    app.cambiarA(otra);
+    igual(app.versionesDe(app.primera), ["hola\nmundo"], "cambiar de pestaña graba bajo la clave de la que se deja");
+    igual(app.versionesDe(otra), [], "no bajo la de destino");
+  }
+
+  // Después, la pausa de la nueva graba lo de la nueva bajo la clave de la
+  // nueva, sin volver a tocar la anterior.
+  {
+    const app = await montar();
+    app.reemplazar("hola\nmundo");
+    const nueva = app.nueva();
+    app.reemplazar("en la nueva");
+    app.pasaLaPausa();
+    igual(app.versionesDe(app.primera), ["hola\nmundo"]);
+    igual(app.versionesDe(nueva), ["en la nueva"]);
+  }
+
+  // El reemplazo deja a la anterior con el título de un documento ajeno: sus
+  // versiones no se mezclan con las de ese otro.
+  {
+    const app = await montar({ "untitled:hola": [{ id: "ajeno", savedAt: 1, content: "hola\nde otro" }] });
+    app.reemplazar("Plan\nuno");
+    app.pasaLaPausa();
+    app.reemplazar("hola\nmundo");
+    const nueva = app.nueva();
+    igual(contenidos("untitled:hola"), ["hola\nde otro"], "lo ajeno no se toca");
+    igual(app.versionesDe(app.primera), ["hola\nmundo", "Plan\nuno"], "la anterior sigue en su clave");
+    igual(app.versionesDe(nueva), []);
+  }
+}
+
 console.log(`${pruebas} de ${pruebas} pruebas de claves del historial correctas`);
