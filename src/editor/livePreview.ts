@@ -14,6 +14,7 @@ import {
   ViewPlugin,
   type ViewUpdate,
 } from "@codemirror/view";
+import { footnotes } from "./footnotes.ts";
 import { frontmatterRange } from "./frontmatter.ts";
 import { inlineMath } from "./inlineMath.ts";
 import { MathWidget, mathBlocks } from "./math.ts";
@@ -429,5 +430,5 @@ const livePreviewPlugin = ViewPlugin.fromClass(
 );
 
 export function livePreview(): Extension {
-  return [tableField, mermaidField, mathBlocks(), livePreviewPlugin];
+  return [tableField, mermaidField, mathBlocks(), livePreviewPlugin, footnotes()];
 }
