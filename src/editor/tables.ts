@@ -1,6 +1,6 @@
 import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, type EditorState, type StateCommand } from "@codemirror/state";
-import type { SyntaxNode } from "@lezer/common";
+import type { SyntaxNode, TreeCursor } from "@lezer/common";
 
 export interface TableCell {
   /** Inicio del contenido de la celda, ya sin los espacios de relleno. */
@@ -74,21 +74,42 @@ function cellsOfLine(text: string, offset: number): TableCell[] {
     // Sin barra final, el texto tras la última barra sigue siendo una celda.
     if (i + 1 >= bounds.length && trimmed.slice(start).trim() === "") break;
 
-    const slice = text.slice(start, end);
-    const lead = slice.length - slice.trimStart().length;
-    const trail = slice.length - slice.trimEnd().length;
-    cells.push({ from: offset + start + lead, to: offset + end - trail });
+    cells.push(cellOf(text, start, end, offset));
   }
 
   // Con barra inicial, lo anterior a ella es relleno, no una celda.
   if (!startsWithPipe && bounds[0] > 0) {
-    const slice = text.slice(0, bounds[0]);
-    const lead = slice.length - slice.trimStart().length;
-    const trail = slice.length - slice.trimEnd().length;
-    cells.unshift({ from: offset + lead, to: offset + bounds[0] - trail });
+    cells.unshift(cellOf(text, 0, bounds[0], offset));
   }
 
   return cells;
+}
+
+/**
+ * El texto que una celda muestra. En GFM `\|` es la forma de escribir una barra
+ * dentro de una celda sin cerrarla, y se lee como `|` incluso dentro de un
+ * código en línea: el escape sólo existe para la tabla, así que se deshace
+ * antes de interpretar nada más.
+ */
+export function cellDisplayText(raw: string): string {
+  return raw.replaceAll("\\|", "|");
+}
+
+/**
+ * La celda entre `start` y `end` de la línea, sin el relleno. Una celda en
+ * blanco no tiene contenido que acotar: quitarle el relleno por los dos lados
+ * daba un rango al revés (`from > to`) y Tab no la encontraba. Se queda en un
+ * punto tras el primer espacio, donde Enter deja el cursor en una fila nueva.
+ */
+function cellOf(text: string, start: number, end: number, offset: number): TableCell {
+  const slice = text.slice(start, end);
+  if (slice.trim() === "") {
+    const at = offset + start + Math.min(1, slice.length);
+    return { from: at, to: at };
+  }
+  const lead = slice.length - slice.trimStart().length;
+  const trail = slice.length - slice.trimEnd().length;
+  return { from: offset + start + lead, to: offset + end - trail };
 }
 
 /**
@@ -142,16 +163,30 @@ const LISTS = new Set(["BulletList", "OrderedList"]);
  * Así no se reinterpreta a mano la sintaxis de los contenedores.
  */
 export function tableSource(state: EditorState, node: SyntaxNode): TableSource {
-  const doc = state.doc;
-  const first = doc.lineAt(node.from);
-  const last = doc.lineAt(node.to);
   const context: TableContext = { quoted: false, lists: 0 };
   for (let up = node.parent; up; up = up.parent) {
     if (up.name === "Blockquote") context.quoted = true;
     else if (LISTS.has(up.name)) context.lists++;
   }
+  return readTable(state, node.cursor(), context);
+}
 
-  if (!node.parent || node.parent.name === "Document") {
+/**
+ * Lo mismo que `tableSource`, sobre un cursor ya situado en el `Table` y con el
+ * contexto que el llamante conoce por haber bajado hasta ahí. Es la versión de
+ * `buildTables`, que recorre miles de tablas en cada transacción: el cursor no
+ * reserva un objeto por nodo y no hace falta subir por los padres. El cursor
+ * vuelve al `Table` al terminar.
+ */
+export function readTable(state: EditorState, cursor: TreeCursor, context: TableContext): TableSource {
+  const doc = state.doc;
+  const from = cursor.from;
+  const first = doc.lineAt(from);
+  const last = doc.lineAt(cursor.to);
+
+  // Sólo cuelga de un contenedor si hay cita o lista: el padre de una tabla
+  // es el documento, una cita o un ítem, y no hay ítem sin lista.
+  if (!context.quoted && context.lists === 0) {
     return {
       from: first.from,
       to: last.to,
@@ -161,24 +196,39 @@ export function tableSource(state: EditorState, node: SyntaxNode): TableSource {
     };
   }
 
-  const starts = new Map<number, number>();
-  for (let child = node.firstChild; child; child = child.nextSibling) {
-    if (child.name === "QuoteMark") continue;
-    const number = doc.lineAt(child.from).number;
-    if (!starts.has(number)) starts.set(number, child.from);
-  }
-
+  // Los hijos vienen en orden, así que las líneas se recorren a la vez que
+  // ellos: el primer hijo de cada línea marca dónde empieza su fila.
   const lines: TableLine[] = [];
-  for (let number = first.number; number <= last.number; number++) {
-    const line = doc.line(number);
-    const start = number === first.number ? node.from : (starts.get(number) ?? line.from);
+  let line = first;
+  let start = from;
+  const close = (): void => {
     lines.push({ from: start, text: doc.sliceString(start, line.to) });
+  };
+  if (cursor.firstChild()) {
+    do {
+      if (cursor.from <= line.to || cursor.name === "QuoteMark") continue;
+      close();
+      // Una línea sin hijos propios (no debería pasar) cuenta entera.
+      line = doc.line(line.number + 1);
+      while (cursor.from > line.to) {
+        start = line.from;
+        close();
+        line = doc.line(line.number + 1);
+      }
+      start = cursor.from;
+    } while (cursor.nextSibling());
+    cursor.parent();
+  }
+  close();
+  while (line.number < last.number) {
+    line = doc.line(line.number + 1);
+    start = line.from;
+    close();
   }
 
   // La fila nueva copia el prefijo de la última línea, que siempre es de
   // continuación: el marcador de lista de la primera no se repite.
-  const tail = lines[lines.length - 1];
-  const prefix = last.number === first.number ? "" : doc.sliceString(last.from, tail.from);
+  const prefix = last.number === first.number ? "" : doc.sliceString(last.from, start);
   return { from: first.from, to: last.to, lines, context, prefix };
 }
 

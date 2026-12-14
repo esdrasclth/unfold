@@ -6,11 +6,12 @@
  * comandos reciben el estado y un `dispatch`. No hace falta montar un editor.
  */
 import assert from "node:assert/strict";
-import { EditorState } from "@codemirror/state";
+import { EditorSelection, EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { buildTables } from "../src/editor/livePreview.ts";
-import { nextCell, nextRow, previousCell, tableAt } from "../src/editor/tables.ts";
+import { buildTables, livePreview } from "../src/editor/livePreview.ts";
+import { cellDisplayText, nextCell, nextRow, previousCell, tableAt } from "../src/editor/tables.ts";
 
 function estado(doc, anchor = doc.length, head = anchor) {
   const state = EditorState.create({
@@ -226,6 +227,200 @@ const TABLA = "| a | b |\n| - | - |\n| 1 | 2 |";
   assert.ok(lista.every((t) => t.source === TABLA && t.block));
   // El cursor en una no oculta las otras.
   assert.equal(tablas(doc, doc.indexOf("> | 1")).length, 2);
+}
+
+
+// ── El campo reutiliza o parchea al mover el cursor, sin desviarse ──────────
+{
+  /** Los widgets de tabla que el campo aporta al editor, como texto comparable. */
+  const delCampo = (state) => {
+    const salida = [];
+    for (const fuente of state.facet(EditorView.decorations)) {
+      if (typeof fuente === "function") continue; // los del ViewPlugin necesitan vista
+      fuente.between(0, state.doc.length, (from, to, value) => {
+        if (value.spec.widget?.constructor.name === "TableWidget") salida.push(`${from}-${to}:${value.spec.widget.source}`);
+      });
+    }
+    return salida.sort();
+  };
+  const deCero = (state) => {
+    const salida = [];
+    buildTables(state).between(0, state.doc.length, (from, to, value) => salida.push(`${from}-${to}:${value.spec.widget.source}`));
+    return salida.sort();
+  };
+
+  const doc = `Uno\n\n${TABLA}\n\n> ${TABLA.replaceAll("\n", "\n> ")}\n\nDos\n\n- x\n\n  ${TABLA.replaceAll("\n", "\n  ")}\n\nTres\n`;
+  let state = EditorState.create({
+    doc,
+    selection: { anchor: 0 },
+    extensions: [markdown({ base: markdownLanguage, addKeymap: false }), livePreview(), EditorState.allowMultipleSelections.of(true)],
+  });
+  ensureSyntaxTree(state, doc.length, 5000);
+  // El árbol completo llega al estado con la primera transacción.
+  state = state.update({ selection: { anchor: 1 } }).state;
+  assert.equal(delCampo(state).length, 3);
+
+  const paradas = [
+    doc.indexOf("Dos"), // fuera: se reutiliza
+    doc.indexOf("| 1"), // entra en la primera
+    doc.indexOf("> | a"), // salta de la primera a la de la cita
+    doc.indexOf("Tres"), // sale
+    doc.indexOf("  | 1"), // entra en la de la lista
+    0,
+  ];
+  for (const pos of paradas) {
+    state = state.update({ selection: { anchor: pos } }).state;
+    assert.deepEqual(delCampo(state), deCero(state), `cursor en ${pos}`);
+  }
+
+  // Varias selecciones: dos tablas en crudo a la vez, y luego ninguna.
+  state = state.update({
+    selection: EditorSelection.create([EditorSelection.cursor(doc.indexOf("| 1")), EditorSelection.cursor(doc.indexOf("  | 1"))]),
+  }).state;
+  assert.equal(delCampo(state).length, 1);
+  assert.deepEqual(delCampo(state), deCero(state));
+  state = state.update({ selection: { anchor: doc.indexOf("Dos") } }).state;
+  assert.equal(delCampo(state).length, 3);
+  assert.deepEqual(delCampo(state), deCero(state));
+}
+
+
+// ── Celdas vacías: un rango válido, y Tab no se atasca en ellas ─────────────
+{
+  const doc = "| a | b |\n| - | - |\n| 1 | 2 |";
+  // Enter en la última fila crea `|  |  |` y deja el cursor en su primera celda.
+  let s = ejecutar(nextRow, estado(doc, doc.indexOf("2 |")));
+  assert.equal(s.doc.toString(), `${doc}\n|  |  |`);
+  const fila = doc.length + 1;
+  assert.equal(s.selection.main.head, fila + 2);
+
+  const model = tableAt(s, s.selection.main.head);
+  const vacias = model.rows[3].cells;
+  assert.equal(vacias.length, 2);
+  for (const cell of vacias) {
+    assert.ok(cell.from <= cell.to, `rango ${cell.from}-${cell.to} invertido`);
+    assert.equal(cell.from, cell.to, "una celda vacía es un punto");
+  }
+  // Tras el primer espacio de cada celda, igual que el cursor de la fila nueva.
+  assert.deepEqual(vacias.map((c) => c.from - fila), [2, 5]);
+
+  // Tab pasa a la segunda celda vacía, Shift+Tab vuelve, y otro Tab añade fila.
+  s = ejecutar(nextCell, s);
+  assert.equal(s.selection.main.head, fila + 5, "Tab avanza a la segunda celda vacía");
+  const segunda = s;
+  s = ejecutar(previousCell, s);
+  assert.equal(s.selection.main.head, fila + 2, "Shift+Tab vuelve a la primera");
+  s = ejecutar(previousCell, s);
+  assert.equal(seleccion(s), "2", "y de ahí a la última celda con texto");
+  s = ejecutar(nextCell, segunda);
+  assert.equal(s.doc.toString(), `${doc}\n|  |  |\n|  |  |`);
+
+  // También con más relleno y en una tabla dentro de una cita.
+  const cita = "> | a | b |\n> | - | - |\n> |    | x |";
+  const st = estado(cita, cita.indexOf("x"));
+  const ultima = tableAt(st, st.selection.main.head).rows[2].cells;
+  assert.ok(ultima[0].from <= ultima[0].to);
+  assert.equal(st.doc.sliceString(ultima[0].from - 2, ultima[0].from), "| ", "tras el primer espacio");
+  assert.equal(seleccion(ejecutar(previousCell, st)), "");
+}
+
+
+// ── `\|` en una celda se muestra como `|` ───────────────────────────────────
+{
+  assert.equal(cellDisplayText("a \\| b"), "a | b");
+  assert.equal(cellDisplayText("`x \\|\\| y`"), "`x || y`", "también dentro de código");
+  assert.equal(cellDisplayText("sin barras"), "sin barras");
+  // La barra escapada no parte la celda, y lo que se dibuja es la barra sola.
+  const doc = "| a \\| b | c |\n| - | - |\n| 1 | 2 |";
+  const st = estado(doc, 0);
+  const cabecera = tableAt(st, 2).rows[0].cells;
+  assert.equal(cabecera.length, 2);
+  assert.equal(cellDisplayText(texto(st, cabecera[0])), "a | b");
+}
+
+
+// ── Continuación perezosa: líneas de la tabla en cita sin su `>` ────────────
+{
+  const doc = "> | a | b |\n| - | - |\n| 1 | 2 |\n\nFin\n";
+  const [tabla, ...resto] = tablas(doc, doc.length);
+  assert.equal(resto.length, 0);
+  assert.equal(tabla.from, 0);
+  assert.equal(tabla.to, doc.indexOf("\n\nFin"));
+  assert.equal(tabla.source, TABLA, "sin `> ` en la primera y nada que quitar en las demás");
+  assert.deepEqual(tabla.context, { quoted: true, lists: 0 });
+
+  const st = estado(doc, doc.indexOf("a |"));
+  const model = tableAt(st, st.selection.main.head);
+  assert.deepEqual(
+    model.rows.map((r) => r.cells.map((c) => texto(st, c))),
+    [["a", "b"], ["-", "-"], ["1", "2"]],
+  );
+  let s = ejecutar(nextCell, ejecutar(nextCell, st));
+  assert.equal(seleccion(s), "1", "Tab cruza a la línea perezosa");
+  // La fila nueva copia el prefijo de la última línea, que aquí no lleva `>`.
+  assert.equal(model.prefix, "");
+  s = ejecutar(nextRow, estado(doc, doc.indexOf("2 |")));
+  assert.equal(s.doc.toString(), "> | a | b |\n| - | - |\n| 1 | 2 |\n|  |  |\n\nFin\n");
+
+  // Mezcla: sólo la última línea es perezosa.
+  const mezcla = "> | a | b |\n> | - | - |\n| 1 | 2 |\n";
+  const [otra] = tablas(mezcla, mezcla.length);
+  assert.equal(otra.source, TABLA);
+}
+
+// ── Sangría con tabulador ────────────────────────────────────────────────────
+{
+  const casos = [
+    ["- ítem\n\n\t| a | b |\n\t| - | - |\n\t| 1 | 2 |\n\nFin\n", "\t", { quoted: false, lists: 1 }],
+    ["-\t| a | b |\n\t| - | - |\n\t| 1 | 2 |\n\nFin\n", "\t", { quoted: false, lists: 1 }],
+    ["1.\t| a | b |\n\t| - | - |\n\t| 1 | 2 |\n\nFin\n", "\t", { quoted: false, lists: 1 }],
+    [">\t| a | b |\n>\t| - | - |\n>\t| 1 | 2 |\n\nFin\n", ">\t", { quoted: true, lists: 0 }],
+  ];
+  for (const [doc, prefijo, contexto] of casos) {
+    const [tabla, ...resto] = tablas(doc, doc.length);
+    assert.equal(resto.length, 0, JSON.stringify(doc));
+    assert.equal(tabla.source, TABLA, `sin el tabulador: ${JSON.stringify(doc)}`);
+    assert.deepEqual(tabla.context, contexto);
+
+    const st = estado(doc, doc.indexOf("a |"));
+    const model = tableAt(st, st.selection.main.head);
+    assert.equal(model.prefix, prefijo);
+    assert.deepEqual(model.rows.map((r) => r.cells.map((c) => texto(st, c))), [["a", "b"], ["-", "-"], ["1", "2"]]);
+    const s = ejecutar(nextRow, estado(doc, doc.indexOf("2 |")));
+    assert.ok(s.doc.toString().includes(`| 1 | 2 |\n${prefijo}|  |  |\n`), `fila nueva con ${JSON.stringify(prefijo)}`);
+  }
+}
+
+// ── Barras escapadas y celdas vacías en tablas anidadas ─────────────────────
+{
+  const cita = "> | a \\| b | c |\n> | - | - |\n> |  | 2 |\n\nFin\n";
+  const [tabla] = tablas(cita, cita.length);
+  assert.equal(tabla.source, "| a \\| b | c |\n| - | - |\n|  | 2 |");
+
+  const st = estado(cita, cita.indexOf("c |"));
+  const model = tableAt(st, st.selection.main.head);
+  assert.deepEqual(model.rows[0].cells.map((c) => texto(st, c)), ["a \\| b", "c"], "la barra escapada no parte la celda");
+  assert.equal(cellDisplayText(texto(st, model.rows[0].cells[0])), "a | b");
+  const vacia = model.rows[2].cells[0];
+  assert.equal(vacia.from, vacia.to);
+  assert.equal(st.doc.sliceString(st.doc.lineAt(vacia.from).from, vacia.from), "> | ", "tras el `> |` y su primer espacio");
+
+  // Tab desde «c» cae en la celda vacía, no en el `>` ni en la anterior.
+  let s = ejecutar(nextCell, st);
+  assert.equal(s.selection.main.head, vacia.from);
+  s = ejecutar(nextCell, s);
+  assert.equal(seleccion(s), "2");
+
+  const lista = "- ítem\n\n  | x \\| y |  |\n  | - | - |\n  | 1 | 2 |\n";
+  const sl = estado(lista, lista.indexOf("x"));
+  const cabecera = tableAt(sl, sl.selection.main.head).rows[0].cells;
+  assert.equal(cabecera.length, 2);
+  assert.equal(texto(sl, cabecera[0]), "x \\| y");
+  assert.equal(cabecera[1].from, cabecera[1].to, "la celda vacía de la lista es un punto");
+  s = ejecutar(nextCell, sl);
+  assert.equal(s.selection.main.head, cabecera[1].from, "Tab llega a la celda vacía");
+  s = ejecutar(nextCell, s);
+  assert.equal(seleccion(s), "1");
 }
 
 console.log("tablas: ok");
